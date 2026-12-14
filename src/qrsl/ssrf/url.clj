@@ -7,7 +7,8 @@
   redirect resolution. It never performs IO."
   (:require [clojure.string :as str]
             [qrsl.ssrf.ip :as ip])
-  (:import (java.net URI URISyntaxException)))
+  (:import (java.net URI URISyntaxException)
+           (java.util Locale)))
 
 (def max-url-length 8192)
 (def max-location-length 2048)
@@ -17,6 +18,11 @@
 (def ^:private label-re #"^[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?$")
 (def ^:private numeric-host-re #"^[0-9.xX]+$")
 (def ^:private forbidden-chars-re #"[<>\"{}|^`\\]")
+
+(defn- lower-case
+  "Locale-independent lower-case (immune to tr-TR dotless-i surprises)."
+  ^String [s]
+  (.toLowerCase ^String (str s) Locale/ROOT))
 
 (defn- fail [code message]
   {:ok? false :error {:code code :message message}})
@@ -42,7 +48,7 @@
         (int p)))))
 
 (defn- normalize-hostname [host]
-  (let [h (str/lower-case host)
+  (let [h (lower-case host)
         h (if (str/ends-with? h ".") (subs h 0 (dec (count h))) h)]
     (when (and (seq h)
                (<= (count h) 253)
@@ -107,7 +113,7 @@
                 :ipv6? false
                 :ip {:version 4 :value v4}}
 
-            (re-matches numeric-host-re (str/lower-case host-raw))
+            (re-matches numeric-host-re (lower-case host-raw))
             {:error {:code :ssrf/invalid-host :message "invalid IPv4 literal"}}
 
             :else
@@ -150,7 +156,7 @@
 
         :else
         (if-let [[_ raw-scheme after-scheme] (re-matches scheme-re s)]
-          (let [scheme (str/lower-case raw-scheme)]
+          (let [scheme (lower-case raw-scheme)]
             (cond
               (not (contains? default-ports scheme))
               (fail :ssrf/unsupported-scheme (str "unsupported scheme " scheme ":"))
@@ -246,14 +252,28 @@
 
         :else
         (let [m (re-matches scheme-re loc)]
-          (if (and m (not (contains? default-ports (str/lower-case (nth m 1)))))
+          (if (and m (not (contains? default-ports (lower-case (nth m 1)))))
             (fail :ssrf/unsupported-scheme
-                  (str "redirect to " (str/lower-case (nth m 1)) ": refused"))
-            (try
-              (let [resolved (.resolve ^URI (:uri base-url) (URI. loc))]
-                (parse-url (.toString resolved)))
-              (catch URISyntaxException _
-                (fail :ssrf/bad-redirect "unparseable redirect location")))))))))
+                  (str "redirect to " (lower-case (nth m 1)) ": refused"))
+            (cond
+              ;; RFC 3986 5.2.2: empty-path query-only reference keeps the base
+              ;; path and replaces the base query ("?q" against /a/b -> /a/b?q).
+              (str/starts-with? loc "?")
+              (let [href (:href base-url)
+                    i (str/index-of href "?")
+                    base-no-query (if i (subs href 0 i) href)]
+                (parse-url (str base-no-query loc)))
+
+              ;; Empty-path fragment-only reference keeps the base path+query.
+              (str/starts-with? loc "#")
+              (parse-url (str (:href base-url) loc))
+
+              :else
+              (try
+                (let [resolved (.resolve ^URI (:uri base-url) (URI. loc))]
+                  (parse-url (.toString resolved)))
+                (catch URISyntaxException _
+                  (fail :ssrf/bad-redirect "unparseable redirect location"))))))))))
 
 (def sensitive-headers
   "Headers that must not be forwarded across origins on redirect."
@@ -265,5 +285,5 @@
   [headers]
   (into {}
         (remove (fn [[k _]]
-                  (contains? sensitive-headers (str/lower-case (name k)))))
+                  (contains? sensitive-headers (lower-case (name k)))))
         headers))

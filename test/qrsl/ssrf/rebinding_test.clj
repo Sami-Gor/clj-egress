@@ -221,12 +221,12 @@
         deadline (+ (System/currentTimeMillis) 1000)
         handle @#'qrsl.ssrf.client/handle-response]
     (testing "a blocked remote address is rejected inside the response handler"
-      (let [r (handle (mk-ctx) resp nil client/defaults "GET" deadline true)]
+      (let [r (handle (mk-ctx) resp client/defaults "GET" deadline deadline true)]
         (is (true? (:peer-blocked r)))
         (is (= "127.0.0.1" (:address r)))))
     (testing "the same peer passes when loopback is explicitly allowed (test mode)"
-      (let [r (handle (mk-ctx) resp nil (assoc client/defaults :allow-loopback? true)
-                      "GET" deadline true)]
+      (let [r (handle (mk-ctx) resp (assoc client/defaults :allow-loopback? true)
+                      "GET" deadline deadline true)]
         (is (not (:peer-blocked r)))
         (is (= 200 (:status r)))
         (is (= "127.0.0.1" (:peer-address r)))))))

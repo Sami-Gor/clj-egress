@@ -4,6 +4,7 @@
             [qrsl.ssrf.core :as ssrf]
             [qrsl.ssrf.test-support :as ts])
   (:import (java.net InetAddress)
+           (java.util Locale)
            (org.apache.hc.client5.http.impl.io PoolingHttpClientConnectionManager)))
 
 ;; ---------------------------------------------------------------------------
@@ -29,6 +30,9 @@
         (= p "/redir-js") (ts/send-redirect ex 302 "javascript:alert(1)")
         (= p "/redir-ftp") (ts/send-redirect ex 302 "ftp://127.0.0.1/x")
         (= p "/no-location") (ts/send-response ex 302 "")
+        (= p "/query-only") (if (= "changed=1" (.getRawQuery (.getRequestURI ex)))
+                              (ts/send-response ex 200 "query-ok")
+                              (ts/send-redirect ex 302 "?changed=1"))
         (= p "/head-405") (if (= method "HEAD")
                             (ts/send-response ex 405 "")
                             (ts/send-response ex 200 "get-fallback"))
@@ -67,6 +71,12 @@
    :resolver resolver
    :hop-timeout-ms 1000
    :budget-ms 4000})
+
+(def ^:private var-resolver-calls (atom 0))
+
+(defn- var-resolver [_host]
+  (swap! var-resolver-calls inc)
+  [(InetAddress/getByName "127.0.0.1")])
 
 (defn- with-client [opts f]
   (let [c (ssrf/make-client opts)]
@@ -266,3 +276,258 @@
         (is (false? (:ok? r)))
         (is (contains? #{:ssrf/connection-failed :ssrf/timeout} (get-in r [:error :code])))
         (is (string? (get-in r [:error :message])))))))
+
+;; ---------------------------------------------------------------------------
+;; Pass 2 hardening: totality, per-call opts, header/method hygiene, deadlines
+;; ---------------------------------------------------------------------------
+
+(deftest closed-client-is-total-test
+  (let [c (ssrf/make-client (base-opts))]
+    (try
+      (ssrf/close! c)
+      (is (true? (ssrf/close! c)) "close! is idempotent")
+      (testing "request after close! returns structured :ssrf/client-closed"
+        (let [r (ssrf/request c (url "a.test" "/ok"))]
+          (is (false? (:ok? r)))
+          (is (= :ssrf/client-closed (get-in r [:error :code])))))
+      (testing "resolve-redirects after close! is total"
+        (let [r (ssrf/resolve-redirects c (url "a.test" "/ok"))]
+          (is (false? (:ok? r)))
+          (is (= :ssrf/client-closed (get-in r [:error :code])))))
+      (finally
+        (ssrf/close! c)))))
+
+(deftest concurrent-close-is-total-test
+  (let [c (ssrf/make-client (base-opts))
+        u (url "a.test" "/slow")
+        futs (doall (mapv (fn [_]
+                            (future (ssrf/request c u {:budget-ms 400 :hop-timeout-ms 400})))
+                          (range 8)))]
+    (Thread/sleep 40)
+    (ssrf/close! c)
+    (doseq [f futs]
+      (let [r (deref f 4000 ::timeout)]
+        (is (map? r) (pr-str r))
+        (is (false? (:ok? r)) (pr-str r))
+        (is (contains? #{:ssrf/client-closed :ssrf/connection-failed
+                         :ssrf/budget-exhausted :ssrf/timeout}
+                       (get-in r [:error :code]))
+            (pr-str r))))))
+
+(deftest invalid-options-headers-and-methods-test
+  (with-client (base-opts)
+    (fn [c]
+      (testing "malformed option types/values return :ssrf/invalid-option"
+        (doseq [opts [{:budget-ms "100"} {:budget-ms 0} {:budget-ms -1}
+                      {:hop-timeout-ms 0} {:hop-timeout-ms "x"}
+                      {:max-redirects -1} {:max-redirects "x"}
+                      {:max-response-bytes -1} {:max-response-bytes "x"}
+                      {:follow-redirects? "yes"}
+                      {:allow-loopback? false} {:allow-addresses ["127.0.0.1"]}
+                      {:resolver (fn [_] [])} {:unknown-option 1}]]
+          (let [r (ssrf/request c (url "a.test" "/ok") opts)]
+            (is (false? (:ok? r)) (pr-str opts))
+            (is (= :ssrf/invalid-option (get-in r [:error :code])) (pr-str [opts r])))))
+
+      (testing "malformed headers return :ssrf/invalid-header"
+        (doseq [h [{" Host" "evil.example"}
+                   {" Authorization" "Bearer x"}
+                   {"Host " "evil.example"}
+                   {"X-Test" 123}
+                   {1 "v"}
+                   {"Bad Name" "x"}
+                   "not-a-map"
+                   5]]
+          (let [r (ssrf/request c (url "a.test" "/ok") {:headers h})]
+            (is (false? (:ok? r)) (pr-str h))
+            (is (= :ssrf/invalid-header (get-in r [:error :code])) (pr-str [h r])))))
+
+      (testing "valid keyword/string header names still work"
+        (let [r (ssrf/request c (url "a.test" "/ok") {:headers {:X-Test "ok"}})]
+          (is (true? (:ok? r)) (pr-str r))))
+
+      (testing "methods outside GET/HEAD return :ssrf/invalid-method"
+        (doseq [m [:post "DELETE" "" "BAD METHOD" 123]]
+          (let [r (ssrf/request c (url "a.test" "/ok") {:method m})]
+            (is (false? (:ok? r)) (pr-str m))
+            (is (= :ssrf/invalid-method (get-in r [:error :code])) (pr-str [m r])))))
+
+      (testing "GET/HEAD keywords and strings are accepted"
+        (doseq [m [:get :head "GET" "HEAD"]]
+          (let [r (ssrf/request c (url "a.test" "/ok") {:method m})]
+            (is (true? (:ok? r)) (pr-str [m r])))))
+
+    (testing "nil/malformed client returns structured errors, never throws"
+      (doseq [bad [nil 42 {} {:client :x}]]
+        (let [r (ssrf/request bad (url "a.test" "/ok"))]
+          (is (false? (:ok? r)) (pr-str bad))
+          (is (= :ssrf/invalid-client (get-in r [:error :code])) (pr-str [bad r])))))
+
+    (testing "make-client rejects invalid construction args with ex-info"
+      (doseq [opts [{:hop-timeout-ms 0} {:budget-ms -1} {:max-connections 0}
+                    {:user-agent 123} {:headers {" Host" "x"}}
+                    {:resolver 42} {:resolver "not-a-fn"}
+                    {:allow-addresses ["not-an-ip"]}]]
+        (is (thrown? clojure.lang.ExceptionInfo (ssrf/make-client opts)) (pr-str opts)))))))
+
+(deftest saturated-budget-does-not-overflow-test
+  (testing "Long/MAX_VALUE budget at client construction and per-call does not overflow"
+    (with-client (assoc (base-opts) :budget-ms Long/MAX_VALUE :hop-timeout-ms 1000)
+      (fn [c]
+        (let [r (ssrf/request c (url "a.test" "/ok") {:budget-ms Long/MAX_VALUE
+                                                      :hop-timeout-ms 1000})]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (= "hello" (:body r))))))))
+
+(deftest per-call-options-are-honoured-test
+  (testing "per-call :max-response-bytes truncates"
+    (with-client (base-opts)
+      (fn [c]
+        (let [r (ssrf/request c (url "a.test" "/big") {:max-response-bytes 10})]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (true? (:truncated? r)))
+          (is (= 10 (count (:body r))))))))
+  (testing "per-call :max-response-bytes can raise the client cap"
+    (with-client (assoc (base-opts) :max-response-bytes 10)
+      (fn [c]
+        (let [r (ssrf/request c (url "a.test" "/big") {:max-response-bytes 1000})]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (= 1000 (count (:body r))))
+          (is (false? (:truncated? r)))))))
+  (testing "per-call :hop-timeout-ms bounds a slow hop"
+    (with-client (assoc (base-opts) :hop-timeout-ms 5000 :budget-ms 5000)
+      (fn [c]
+        (let [started (System/nanoTime)
+              r (ssrf/request c (url "a.test" "/slow") {:hop-timeout-ms 200})
+              elapsed-ms (/ (- (System/nanoTime) started) 1e6)]
+          (is (false? (:ok? r)) (pr-str r))
+          (is (= :ssrf/timeout (get-in r [:error :code])) (pr-str r))
+          (is (< elapsed-ms 1500)
+              (str "per-call hop timeout should fire promptly, took " elapsed-ms "ms")))))))
+
+(deftest query-only-location-redirect-test
+  (with-client (base-opts)
+    (fn [c]
+      (let [r (ssrf/request c (url "a.test" "/query-only"))]
+        (is (true? (:ok? r)) (pr-str r))
+        (is (= 200 (:status r)))
+        (is (= "query-ok" (:body r)))
+        (is (= (str (url "a.test" "/query-only") "?changed=1") (:final-url r)))
+        (is (= 2 (count (:hops r))))))))
+
+(deftest slowloris-header-drip-test
+  (let [ss (java.net.ServerSocket. 0 1 (java.net.InetAddress/getLoopbackAddress))
+        port (.getLocalPort ss)
+        stop (atom false)
+        server-thread
+        (future
+          (try
+            (let [sock (.accept ss)]
+              (try
+                (let [os (.getOutputStream sock)
+                      header-bytes (.getBytes (str "HTTP/1.1 200 OK\r\nX-Drip: "
+                                                   (apply str (repeat 2000 "a"))
+                                                   "\r\n\r\n")
+                                              "ISO-8859-1")]
+                  (doseq [b header-bytes]
+                    (when-not @stop
+                      (.write os (int b))
+                      (.flush os)
+                      (Thread/sleep 20))))
+                  (catch Exception _ nil)
+              (finally
+                (try (.close sock) (catch Exception _ nil)))))
+            (catch Exception _ nil)))]
+    (try
+      (let [c (ssrf/make-client {:allow-loopback? true
+                                 :hop-timeout-ms 300
+                                 :budget-ms 5000})
+            started (System/nanoTime)
+            r (try (ssrf/request c (str "http://127.0.0.1:" port "/"))
+                   (finally (ssrf/close! c)))
+            elapsed-ms (/ (- (System/nanoTime) started) 1e6)]
+        (is (false? (:ok? r)) (pr-str r))
+        (is (= :ssrf/timeout (get-in r [:error :code])) (pr-str r))
+        (is (< elapsed-ms 2000)
+            (str "hop timeout should beat the 5000ms budget, took " elapsed-ms "ms")))
+      (finally
+        (reset! stop true)
+        (try (.close ss) (catch Exception _ nil))
+        (future-cancel server-thread)))))
+
+(deftest concurrent-same-host-mixed-outcomes-test
+  (let [tmp (java.net.ServerSocket. 0 1 (java.net.InetAddress/getLoopbackAddress))
+        closed-port (.getLocalPort tmp)]
+    (.close tmp)
+    (let [answer (atom 0)
+          res-fn (fn [_]
+                   (if (even? (swap! answer inc))
+                     [(InetAddress/getByName "10.0.0.1")]
+                     [(InetAddress/getByName "127.0.0.1")]))
+          c (ssrf/make-client {:resolver res-fn
+                               :allow-loopback? true
+                               :budget-ms 2000
+                               :hop-timeout-ms 500})
+          u (str "http://same.test:" closed-port "/")]
+      (try
+        (dotimes [i 10]
+          (let [f1 (future (ssrf/request c u))
+                f2 (future (ssrf/request c u))
+                r1 (deref f1 4000 ::timeout)
+                r2 (deref f2 4000 ::timeout)
+                codes (set (map #(get-in % [:error :code]) [r1 r2]))]
+            (is (every? map? [r1 r2]) (str "iteration " i))
+            (is (= #{:ssrf/blocked-ip :ssrf/connection-failed} codes)
+                (pr-str [i r1 r2]))))
+        (finally
+          (ssrf/close! c))))))
+
+(deftest resolver-validation-test
+  (testing "reify IFn resolver is accepted and invoked"
+    (let [calls (atom 0)
+          res-fn (reify clojure.lang.IFn
+                   (invoke [_ _host]
+                     (swap! calls inc)
+                     [(InetAddress/getByName "127.0.0.1")]))
+          c (ssrf/make-client {:allow-loopback? true
+                               :resolver res-fn
+                               :budget-ms 2000
+                               :hop-timeout-ms 1000})]
+      (try
+        (let [r (ssrf/request c (url "a.test" "/ok"))]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (= 1 @calls)))
+        (finally (ssrf/close! c)))))
+  (testing "Var resolver is accepted and invoked"
+    (reset! var-resolver-calls 0)
+    (let [c (ssrf/make-client {:allow-loopback? true
+                               :resolver #'var-resolver
+                               :budget-ms 2000
+                               :hop-timeout-ms 1000})]
+      (try
+        (let [r (ssrf/request c (url "a.test" "/ok"))]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (= 1 @var-resolver-calls)))
+        (finally (ssrf/close! c)))))
+  (testing "non-callable resolver is rejected at construction"
+    (is (thrown? clojure.lang.ExceptionInfo (ssrf/make-client {:resolver 42})))
+    (is (thrown? clojure.lang.ExceptionInfo (ssrf/make-client {:resolver "not-a-fn"})))))
+
+(deftest turkish-locale-client-headers-test
+  (let [prev (Locale/getDefault)]
+    (try
+      (Locale/setDefault (Locale. "tr" "TR"))
+      (testing "header names normalize with Locale/ROOT and same-origin auth is preserved"
+        (with-client (assoc (base-opts) :headers {"AUTHORIZATION" "Bearer secret"})
+          (fn [c]
+            (let [r (ssrf/request c (url "a.test" "/echo-auth"))]
+              (is (true? (:ok? r)) (pr-str r))
+              (is (= "auth=Bearer secret" (:body r)))))))
+      (testing "cross-origin stripping works under tr-TR"
+        (with-client (assoc (base-opts) :headers {"AUTHORIZATION" "Bearer secret"})
+          (fn [c]
+            (let [r (ssrf/request c (url "a.test" "/redir-cross"))]
+              (is (true? (:ok? r)) (pr-str r))
+              (is (= "auth=none" (:body r)))))))
+      (finally
+        (Locale/setDefault prev)))))

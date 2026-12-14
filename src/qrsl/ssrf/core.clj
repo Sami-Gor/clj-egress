@@ -1,5 +1,5 @@
 (ns qrsl.ssrf.core
-  "Public API for net.qrsl/ssrf-http.
+  "Public API for net.qrsl/clj-egress.
 
   Usage:
 
@@ -12,7 +12,11 @@
         (finally (ssrf/close! client))))
 
   Every call returns a structured map and never throws for network, DNS,
-  validation or timeout failures."
+  validation, option, closed-client or timeout failures. Instance-level
+  options (such as `:resolver`, `:allow-loopback?`, `:allow-addresses`) are
+  configured on `make-client`; per-call options are limited to the URL,
+  method, headers and limits/budget overrides documented on
+  `qrsl.ssrf.client/request`."
   (:require [qrsl.ssrf.client :as client]))
 
 (defn make-client
