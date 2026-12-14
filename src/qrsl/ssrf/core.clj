@@ -1,0 +1,42 @@
+(ns qrsl.ssrf.core
+  "Public API for net.qrsl/ssrf-http.
+
+  Usage:
+
+    (require '[qrsl.ssrf.core :as ssrf])
+
+    (let [client (ssrf/make-client {:budget-ms 3000})]
+      (try
+        (ssrf/request client \"https://example.com/\" {:method :head})
+        (ssrf/resolve-redirects client \"https://example.com/\")
+        (finally (ssrf/close! client))))
+
+  Every call returns a structured map and never throws for network, DNS,
+  validation or timeout failures."
+  (:require [qrsl.ssrf.client :as client]))
+
+(defn make-client
+  "Create an SSRF-safe client. See `qrsl.ssrf.client/make-client` for options."
+  ([] (client/make-client))
+  ([opts] (client/make-client opts)))
+
+(defn close!
+  "Close a client created by `make-client`. Idempotent; returns true."
+  [client]
+  (client/close! client))
+
+(defn request
+  "Perform a bounded, SSRF-safe HTTP request.
+
+  `(request client \"https://example.com/\")` or
+  `(request client \"https://example.com/\" {:method :head ...})`.
+  Returns a structured result map; never throws for network, DNS, validation
+  or timeout failures."
+  ([client opts-or-url] (client/request client opts-or-url))
+  ([client url opts] (client/request client url opts)))
+
+(defn resolve-redirects
+  "Resolve a URL to its final destination (HEAD, GET fallback on 405/501)
+  without downloading bodies. Returns a structured result map."
+  ([client opts-or-url] (client/resolve-redirects client opts-or-url))
+  ([client url opts] (client/resolve-redirects client url opts)))

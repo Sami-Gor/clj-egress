@@ -1,0 +1,6 @@
+/.cpcache/
+/.clj-kondo/.cache/
+/.nrepl-port
+/target/
+*.class
+.DS_Store

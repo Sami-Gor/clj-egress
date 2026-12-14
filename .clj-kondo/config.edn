@@ -1,0 +1,7 @@
+{:linters
+ {:unused-binding {:level :warning}
+  :unused-private-var {:level :warning}
+  :unused-namespace {:level :warning}
+  :unused-referred-var {:level :warning}
+  :missing-docstring {:level :off}
+  :shadowed-var {:level :warning}}}
