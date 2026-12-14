@@ -3,6 +3,10 @@ name: CI
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
     branches: [main]
@@ -13,21 +17,22 @@ jobs:
   test:
     name: Lint, reflection, tests, package (JDK 21)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK 21 (Temurin)
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '21'
 
       - name: Set up Clojure CLI and clj-kondo
-        uses: DeLaGuardo/setup-clojure@13.8.0
+        uses: DeLaGuardo/setup-clojure@904f30e4c15ed93873427f018aac3de830a2f04a # 13.8.0
         with:
-          cli: latest
-          clj-kondo: latest
+          cli: 1.12.8.1686
+          clj-kondo: 2026.12.07
 
       - name: Clojure CLI info
         run: |
@@ -35,7 +40,7 @@ jobs:
           java -version
 
       - name: Cache Maven and Clojure CLI caches
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.m2/repository
@@ -73,7 +78,20 @@ jobs:
         run: |
           set -euo pipefail
           clojure -T:build jar
-          test -s target/clj-egress-0.1.0-SNAPSHOT.jar
-          ls -l target/clj-egress-0.1.0-SNAPSHOT.jar
+          jar_file=target/clj-egress-0.1.0-SNAPSHOT.jar
+          test -s "$jar_file"
+          ls -l "$jar_file"
+          jar tf "$jar_file" | grep -qx 'META-INF/LICENSE'
           grep -q '<artifactId>clj-egress</artifactId>' target/classes/META-INF/maven/net.qrsl/clj-egress/pom.xml
-          echo "JAR and pom.xml verified"
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          ns = {'m': 'http://maven.apache.org/POM/4.0.0'}
+          root = ET.parse('target/classes/META-INF/maven/net.qrsl/clj-egress/pom.xml').getroot()
+          deps = [(d.findtext('m:groupId', namespaces=ns), d.findtext('m:artifactId', namespaces=ns))
+                  for d in root.findall('m:dependencies/m:dependency', ns)]
+          expected = [('org.clojure', 'clojure'),
+                      ('org.apache.httpcomponents.client5', 'httpclient5')]
+          assert sorted(deps) == sorted(expected), f"unexpected POM dependencies: {deps}"
+          print("POM runtime dependencies verified:", deps)
+          PY
+          echo "JAR (including META-INF/LICENSE) and pom.xml verified"

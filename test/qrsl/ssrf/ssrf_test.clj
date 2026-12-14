@@ -1,10 +1,14 @@
 (ns qrsl.ssrf.ssrf-test
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
+            [qrsl.ssrf.client :as client]
             [qrsl.ssrf.core :as ssrf]
             [qrsl.ssrf.test-support :as ts])
-  (:import (java.net InetAddress)
+  (:import (com.sun.net.httpserver HttpHandler HttpsConfigurator HttpsExchange HttpsServer)
+           (java.net InetAddress)
+           (java.security KeyStore)
            (java.util Locale)
+           (javax.net.ssl ExtendedSSLSession KeyManagerFactory SNIHostName SSLContext)
            (org.apache.hc.client5.http.impl.io PoolingHttpClientConnectionManager)))
 
 ;; ---------------------------------------------------------------------------
@@ -36,6 +40,10 @@
         (= p "/head-405") (if (= method "HEAD")
                             (ts/send-response ex 405 "")
                             (ts/send-response ex 200 "get-fallback"))
+        (= p "/echo-method") (ts/send-response ex 200 (str "method=" method))
+        (str/starts-with? p "/redir-status/")
+        (let [status (parse-long (subs p 14))]
+          (ts/send-redirect ex status "/echo-method"))
         (str/starts-with? p "/chain/")
         (let [n (parse-long (subs p 7))]
           (if (< n 9)
@@ -531,3 +539,137 @@
               (is (= "auth=none" (:body r)))))))
       (finally
         (Locale/setDefault prev)))))
+
+;; ---------------------------------------------------------------------------
+;; Pass 3: redirect/method integration and TLS/SNI coverage
+;; ---------------------------------------------------------------------------
+
+(deftest follow-redirects-false-test
+  (with-client (base-opts)
+    (fn [c]
+      (let [r (ssrf/request c (url "a.test" "/r1") {:follow-redirects? false})]
+        (is (true? (:ok? r)) (pr-str r))
+        (is (= 302 (:status r)))
+        (is (= 1 (count (:hops r))))
+        (is (= (url "a.test" "/r1") (:final-url r)))
+        (is (= "/r2" (get-in r [:headers "location"])))))))
+
+(deftest redirect-method-transitions-test
+  (with-client (base-opts)
+    (fn [c]
+      (doseq [status [301 302 303 307 308]]
+        (testing (str "GET across " status)
+          (let [r (ssrf/request c (url "a.test" (str "/redir-status/" status)))]
+            (is (true? (:ok? r)) (pr-str r))
+            (is (= 2 (count (:hops r))))
+            (is (= status (get-in r [:hops 0 :status])))
+            (is (= "GET" (get-in r [:hops 1 :method])))
+            (is (= "method=GET" (:body r)))))
+        (testing (str "HEAD across " status)
+          (let [r (ssrf/request c (url "a.test" (str "/redir-status/" status)) {:method :head})]
+            (is (true? (:ok? r)) (pr-str r))
+            (is (= 2 (count (:hops r))))
+            (is (= status (get-in r [:hops 0 :status])))
+            (is (= "HEAD" (get-in r [:hops 1 :method]))))))))
+  (testing "next-method follows RFC redirect method semantics"
+    (let [next-method @#'client/next-method]
+      (is (= "GET" (next-method 301 "POST")))
+      (is (= "GET" (next-method 302 "POST")))
+      (is (= "GET" (next-method 303 "POST")))
+      (is (= "POST" (next-method 307 "POST")))
+      (is (= "POST" (next-method 308 "POST")))
+      (is (= "HEAD" (next-method 303 "HEAD")))
+      (is (= "HEAD" (next-method 307 "HEAD")))
+      (is (= "GET" (next-method 307 "GET"))))))
+
+(defn- run-keytool! [args]
+  (let [keytool (str (System/getProperty "java.home") "/bin/keytool")
+        pb (ProcessBuilder. ^java.util.List (vec (cons keytool args)))
+        _ (.redirectErrorStream pb true)
+        p (.start pb)
+        out (slurp (.getInputStream p))
+        code (.waitFor p)]
+    (when-not (zero? code)
+      (throw (ex-info "keytool failed" {:code code :output out :args args}))))
+  true)
+
+(defn- make-server-ssl-context [keystore password]
+  (let [ks (KeyStore/getInstance "PKCS12")]
+    (with-open [in (java.io.FileInputStream. keystore)]
+      (.load ks in (char-array password)))
+    (let [kmf (KeyManagerFactory/getInstance (KeyManagerFactory/getDefaultAlgorithm))
+          _ (.init kmf ks (char-array password))
+          server-ctx (SSLContext/getInstance "TLS")
+          _ (.init server-ctx (.getKeyManagers kmf) nil nil)]
+      server-ctx)))
+
+(defn- with-system-props [props f]
+  (let [old (into {} (map (fn [[k _]] [k (System/getProperty k)]) props))]
+    (try
+      (doseq [[k v] props] (System/setProperty k v))
+      (f)
+      (finally
+        (doseq [[k v] old]
+          (if v
+            (System/setProperty k v)
+            (System/clearProperty k)))))))
+
+(deftest tls-sni-and-hostname-verification-test
+  (let [ks-file (java.io.File/createTempFile "clj-egress-tls" ".p12")
+        _ (.delete ks-file)
+        password "changeit"
+        sni (atom nil)]
+    (try
+      (run-keytool! ["-genkeypair" "-alias" "test" "-keyalg" "RSA" "-keysize" "2048"
+                     "-validity" "2" "-dname" "CN=a.test" "-ext" "SAN=dns:a.test"
+                     "-keystore" (.getAbsolutePath ks-file)
+                     "-storetype" "PKCS12" "-storepass" password "-keypass" password
+                     "-noprompt"])
+      (let [server-ctx (make-server-ssl-context (.getAbsolutePath ks-file) password)
+            srv (HttpsServer/create (java.net.InetSocketAddress. "127.0.0.1" 0) 0)]
+        (.setHttpsConfigurator srv (HttpsConfigurator. server-ctx))
+        (.createContext srv "/"
+                        (reify HttpHandler
+                          (handle [_ ex]
+                            (let [s (.getSSLSession ^HttpsExchange ex)
+                                  names (when (instance? ExtendedSSLSession s)
+                                          (.getRequestedServerNames ^ExtendedSSLSession s))
+                                  nm (when-let [n (first names)]
+                                       (if (instance? SNIHostName n)
+                                         (.getAsciiName ^SNIHostName n)
+                                         (str n)))]
+                              (reset! sni nm)
+                              (ts/send-response ex 200 "tls-ok")))))
+        (.start srv)
+        (let [port (.getPort (.getAddress srv))
+              resolver-fn (fn [h]
+                            (case h
+                              "a.test" [(InetAddress/getByName "127.0.0.1")]
+                              "wrong.test" [(InetAddress/getByName "127.0.0.1")]
+                              (throw (java.net.UnknownHostException. ^String h))))]
+          (try
+            (with-system-props {"javax.net.ssl.trustStore" (.getAbsolutePath ks-file)
+                                "javax.net.ssl.trustStorePassword" password
+                                "javax.net.ssl.trustStoreType" "PKCS12"}
+              (fn []
+                (let [c (ssrf/make-client {:allow-loopback? true
+                                           :resolver resolver-fn
+                                           :budget-ms 4000
+                                           :hop-timeout-ms 2000})]
+                  (try
+                    (testing "TLS succeeds via pinned resolver and sends SNI a.test"
+                      (let [r (ssrf/request c (str "https://a.test:" port "/ok"))]
+                        (is (true? (:ok? r)) (pr-str r))
+                        (is (= 200 (:status r)))
+                        (is (= "tls-ok" (:body r)))
+                        (is (= "a.test" @sni))
+                        (is (= "127.0.0.1" (get-in r [:hops 0 :peer-ip])))))
+                    (testing "certificate hostname verification rejects a wrong host"
+                      (let [r (ssrf/request c (str "https://wrong.test:" port "/ok"))]
+                        (is (false? (:ok? r)) (pr-str r))
+                        (is (= :ssrf/connection-failed (get-in r [:error :code])) (pr-str r))))
+                    (finally (ssrf/close! c))))))
+            (finally
+              (.stop srv 0)))))
+      (finally
+        (.delete ks-file)))))

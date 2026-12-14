@@ -40,6 +40,109 @@
       (is (= "http://example.com/a/c"
              (get-in (url/resolve-location base "c") [:url :href]))))))
 
+(deftest url-parsing-test
+  (testing "valid URLs are parsed and canonicalized"
+    (let [u (parsed "http://example.com/")]
+      (is (= "http" (:scheme u)))
+      (is (= "example.com" (:host u)))
+      (is (= 80 (:port u)))
+      (is (= "/" (:path u)))
+      (is (= "http://example.com/" (:href u))))
+    (let [u (parsed "https://Example.COM:443/Path?x=1#frag")]
+      (is (= "https" (:scheme u)))
+      (is (= "example.com" (:host u)))
+      (is (= 443 (:port u)))
+      (is (= "/Path" (:path u)))
+      (is (= "x=1" (:query u)))
+      (is (= "frag" (:fragment u)))
+      (is (= "https://example.com/Path?x=1" (:href u))))
+    (let [u (parsed "http://example.com:8080/a")]
+      (is (= 8080 (:port u)))
+      (is (= "http://example.com:8080/a" (:href u))))
+    (let [u (parsed "http://127.1/")]
+      (is (= "127.0.0.1" (:host u)))
+      (is (= "http://127.0.0.1/" (:href u))))
+    (let [u (parsed "http://[2001:db8::1]:8080/")]
+      (is (true? (:ipv6? u)))
+      (is (= "2001:db8::1" (:host u)))
+      (is (= "http://[2001:db8::1]:8080/" (:href u))))
+    (let [u (parsed "http://example.com")]
+      (is (= "/" (:path u)))))
+
+  (testing "invalid URLs return the expected structured error codes"
+    (doseq [[input code] [[nil :ssrf/invalid-url]
+                          [42 :ssrf/invalid-url]
+                          ["" :ssrf/invalid-url]
+                          ["ftp://example.com/" :ssrf/unsupported-scheme]
+                          ["javascript:alert(1)" :ssrf/unsupported-scheme]
+                          ["http://user:pass@example.com/" :ssrf/credentials-in-url]
+                          ["http://example.com:99999/" :ssrf/invalid-port]
+                          ["http://example.com:abc/" :ssrf/invalid-port]
+                          ["http:///path" :ssrf/invalid-host]
+                          ["http://exa mple.com/" :ssrf/invalid-url]
+                          ["http://exa\\mple.com/" :ssrf/invalid-url]
+                          ["http://exa%6dple.com/" :ssrf/invalid-host]
+                          ["http://[::1" :ssrf/invalid-host]
+                          ["http://example.com:80:90/" :ssrf/invalid-host]]]
+      (let [r (url/parse-url input)]
+        (is (false? (:ok? r)) (pr-str input))
+        (is (= code (get-in r [:error :code])) (pr-str [input r]))))))
+
+(deftest relative-location-forms-test
+  (let [base (parsed "http://example.com/a/b")]
+    (testing "network-path references"
+      (let [r (url/resolve-location base "//evil.com/x")]
+        (is (true? (:ok? r)) (pr-str r))
+        (is (= "evil.com" (get-in r [:url :host])))
+        (is (= "http://evil.com/x" (get-in r [:url :href]))))
+      (let [r (url/resolve-location base "//127.0.0.1/x")]
+        (is (true? (:ok? r)) (pr-str r))
+        (is (= "127.0.0.1" (get-in r [:url :host])))
+        (is (= "http://127.0.0.1/x" (get-in r [:url :href])))))
+    (testing "absolute and dot-relative paths"
+      (is (= "http://example.com/path"
+             (get-in (url/resolve-location base "/path") [:url :href])))
+      (is (= "http://example.com/path"
+             (get-in (url/resolve-location base "../path") [:url :href])))
+      (is (= "http://example.com/a/path"
+             (get-in (url/resolve-location base "path") [:url :href]))))
+    (testing "query-only and scheme-relative absolute forms"
+      (is (= "http://example.com/a/b?q=1"
+             (get-in (url/resolve-location base "?q=1") [:url :href])))
+      (is (= "https://other.example/z"
+             (get-in (url/resolve-location base "https://other.example/z") [:url :href]))))))
+
+(deftest bad-redirect-test
+  (let [base (parsed "http://example.com/a/b")]
+    (doseq [loc [42 "" "   "
+                 (apply str (repeat 2049 "a"))
+                 "/pa th"
+                 "/pa	th"
+                 "http://evil.example\\@good.example/"
+                 "http://[::1"]]
+      (let [r (url/resolve-location base loc)]
+        (is (false? (:ok? r)) (pr-str loc))
+        (is (= :ssrf/bad-redirect (get-in r [:error :code])) (pr-str [loc r]))))
+    (testing "non-http(s) absolute schemes are refused distinctly"
+      (doseq [loc ["javascript:alert(1)" "ftp://example.com/x" "data:text/plain,hi"]]
+        (let [r (url/resolve-location base loc)]
+          (is (false? (:ok? r)) (pr-str loc))
+          (is (= :ssrf/unsupported-scheme (get-in r [:error :code])) (pr-str [loc r])))))))
+
+(deftest default-port-origin-comparison-test
+  (let [u (fn [s] (parsed s))]
+    (testing "explicit default ports are equivalent to implicit ones"
+      (is (true? (url/same-origin? (u "http://example.com/") (u "http://example.com:80/"))))
+      (is (true? (url/same-origin? (u "https://example.com/") (u "https://example.com:443/")))))
+    (testing "scheme, port and host changes are cross-origin"
+      (is (false? (url/same-origin? (u "http://example.com/") (u "https://example.com/"))))
+      (is (false? (url/same-origin? (u "http://example.com/") (u "http://example.com:8080/"))))
+      (is (false? (url/same-origin? (u "http://example.com/") (u "http://evil.example/")))))
+    (testing "host case and IP canonicalization are origin-equivalent"
+      (is (true? (url/same-origin? (u "http://example.com/a") (u "http://EXAMPLE.COM:80/b"))))
+      (is (true? (url/same-origin? (u "http://127.0.0.1/") (u "http://2130706433/"))))
+      (is (true? (url/same-origin? (u "http://[::1]/") (u "http://[0:0:0:0:0:0:0:1]:80/")))))))
+
 (deftest locale-independent-url-handling-test
   (let [prev (Locale/getDefault)]
     (try

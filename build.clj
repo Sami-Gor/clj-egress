@@ -38,6 +38,9 @@
                              [:distribution "repo"]]]]})
   (b/copy-dir {:src-dirs ["src"]
                :target-dir class-dir})
+  ;; MIT requires the license notice to accompany copies of the software.
+  (b/copy-file {:src "LICENSE"
+                :target (str class-dir "/META-INF/LICENSE")})
   (b/jar {:class-dir class-dir
           :jar-file jar-file})
   (println "Built" jar-file))

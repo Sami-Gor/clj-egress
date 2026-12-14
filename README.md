@@ -182,7 +182,10 @@ Anything unparseable, `nil`, or of an unexpected length is **blocked**
 
 Per-call options: `:url`, `:method` (`:get` default, `:head`), `:headers`,
 and overrides for `:max-redirects`, `:budget-ms`, `:max-response-bytes`,
-`:follow-redirects?`.
+`:hop-timeout-ms`, `:follow-redirects?`. Instance-level options (`:resolver`,
+`:allow-loopback?`, `:allow-addresses`, `:allow-public-transition?`,
+`:max-connections`, `:user-agent`) are configured on `make-client` only and
+are rejected per call with `:ssrf/invalid-option`.
 
 Success: `{:ok? true :status int :final-url string :hops [...] :headers {...} :body string :truncated? bool}`
 
@@ -202,9 +205,10 @@ Closes the client and shuts down its executor. Idempotent.
 {:url "https://example.com/a"
  :status 302                  ;; nil when the hop was blocked before connecting
  :method "GET"                ;; method used on this hop
- :peer-ip "93.184.216.34"     ;; actual connected peer, from EndpointDetails
- :truncated? false
- :blocked true}               ;; present only on a hop refused before connecting
+ :peer-ip "93.184.216.34"     ;; executed hops: actual connected peer, from EndpointDetails
+ :truncated? false            ;; executed hops: whether the body was truncated
+ :blocked true                ;; refused before connecting (literal, DNS, or redirect gate)
+ :peer-blocked false}         ;; failed hop attempts: whether the post-connect peer check failed
 ```
 
 ### Error codes
@@ -226,8 +230,9 @@ Closes the client and shuts down its executor. Idempotent.
 | `:ssrf/timeout` | A single hop timed out before the overall budget |
 | `:ssrf/connection-failed` | Connection error that was not a block/timeout |
 
-Every error map includes `:code`, `:message`, `:hop` (1-based), `:url`, and
-`:host`; `:ssrf/blocked-ip` also includes `:address` when known.
+Every error map includes `:code`, `:message`, and `:hop` (1-based). Failures
+attributed to a specific hop or URL also include `:url` and `:host`;
+`:ssrf/blocked-ip` also includes `:address` when known.
 
 ---
 
@@ -310,7 +315,7 @@ Testing qrsl.ssrf.rebinding-test
 
 Testing qrsl.ssrf.ssrf-test
 
-Ran 22 tests containing 337 assertions.
+Ran 42 tests containing 714 assertions.
 0 failures, 0 errors.
 ```
 
@@ -325,7 +330,11 @@ The suite includes:
   cross-origin `Authorization` stripping vs same-origin preservation,
   `budget-ms` enforcement with pool-release / no-leak check, URL validation,
   redirect-to-`javascript:`/loop refusal, `resolve-redirects` HEAD + 405 GET
-  fallback, connection-failure totality.
+  fallback, `follow-redirects? false`, 301/302/303/307/308 method transitions,
+  per-call option overrides and validation, slow header-drip (`:ssrf/timeout`),
+  concurrent same-host outcomes, resolver validation, local `HttpsServer`
+  TLS/SNI + hostname verification via a pinned resolver, connection-failure
+  totality, and the never-throw boundary after `close!`.
 - **`rebinding_test.clj`** — zero HTTP requests observed at a local
   `HttpServer` with an `AtomicLong` request counter (asserted to stay 0),
   single DNS answers resolving to `127.0.0.1`, mixed `[public, 127.0.0.1]`
@@ -369,10 +378,10 @@ PASS: zero HTTP requests observed by the blocked local server
 
 ```
 $ clj-kondo --lint src test
-linting took 110ms, errors: 0, warnings: 0
+linting took 208ms, errors: 0, warnings: 0
 ```
 
-Reflection check (not a required gate):
+Reflection check (CI gate):
 
 ```
 $ clojure -M -e "(set! *warn-on-reflection* true) (require 'qrsl.ssrf.core :reload-all)"

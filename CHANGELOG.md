@@ -5,7 +5,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-## [0.1.0] — 2026-12-14
+## [0.1.0-SNAPSHOT] — 2026-12-14
 
 Initial v0.1 of `clj-egress` (root namespace `qrsl.ssrf`), an SSRF-safe HTTP
 client for Clojure on the JVM.
@@ -43,13 +43,18 @@ client for Clojure on the JVM.
 - **Bounded reads and timeouts:** per-hop connect/socket/response timeouts,
   `max-response-bytes` truncation, `Content-Encoding` compression disabled,
   and request cancellation plus connection release on budget expiry.
-- **Total, data-first API:** `request`, `resolve-redirects`, `make-client` and
-  `close!` return structured maps; network, DNS, validation and timeout
-  failures never leak raw Java exceptions.
-- **Zero-connection proof:** 22 tests / 337 assertions, including an
-  `HttpServer` with an atomic request counter asserted to remain strictly `0`
-  for direct loopback, IPv4-mapped, 6to4, Teredo, NAT64, alternate IPv4,
-  DNS-rebinding (single-answer and two-hop) and redirect-to-loopback attempts.
+- **Total, data-first API:** `request` and `resolve-redirects` return
+  structured maps; network, DNS, validation, option, closed-client and
+  timeout failures never leak raw Java exceptions. `make-client` creates a
+  client (throwing a clear `ex-info` for invalid construction options) and
+  `close!` closes it and returns `true` (idempotent).
+- **Zero HTTP requests observed (test counter):** 42 tests / 714 assertions,
+  including an `HttpServer` with an atomic request counter asserted to remain
+  strictly `0` for direct loopback, IPv4-mapped, 6to4, Teredo, NAT64,
+  alternate IPv4, DNS-rebinding (single-answer and two-hop) and
+  redirect-to-loopback attempts. The counter observes HTTP requests handled by
+  the local test server; it does not by itself prove that no TCP connection was
+  attempted.
 
 ### Packaging
 
