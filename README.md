@@ -2,6 +2,8 @@
 
 <img src="docs/assets/clj-egress-logo.png" alt="clj-egress by QR Labs" width="520">
 
+[![CI](https://github.com/Sami-Gor/clj-egress/actions/workflows/ci.yml/badge.svg)](https://github.com/Sami-Gor/clj-egress/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/Sami-Gor/clj-egress?include_prereleases&label=release)](https://github.com/Sami-Gor/clj-egress/releases) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Runtime: JDK 21+ / Clojure 1.12](https://img.shields.io/badge/runtime-JDK%2021%2B%20%2F%20Clojure%201.12-informational)](#)
+
 **Fetch user-supplied links without giving users a shortcut into your private network.**
 
 When your app previews a link, fetches a feed, or follows a URL from a QR code, it’s your server—not the person who supplied the link—that makes the request. Your server may be able to reach things that person can’t, such as a private dashboard or an internal service. A URL can also look harmless at first and then redirect somewhere private. This kind of abuse is called server-side request forgery (SSRF).

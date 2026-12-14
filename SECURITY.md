@@ -1,0 +1,77 @@
+# Security Policy
+
+`clj-egress` is an SSRF/egress-safety library. We take suspected bypasses
+seriously and ask that you report them privately rather than in public issues.
+
+## Reporting a vulnerability
+
+Please use **GitHub Private Vulnerability Reporting**:
+
+**https://github.com/Sami-Gor/clj-egress/security/advisories/new**
+
+Do **not** open a public GitHub issue, discussion, or pull request for a
+suspected vulnerability. Public disclosure before a fix is available puts users
+at risk.
+
+### What to include
+
+- Affected version, tag, or commit (`0.1.x` / `main`), and your environment
+  (JDK, Clojure, Apache HttpClient 5 version).
+- A minimal reproducible payload or code snippet, plus what you expected versus
+  what happened.
+- The class of issue you suspect, for example:
+  - DNS pinning / rebinding (e.g. a resolution that changes between check and
+    connect, or a bypass of the custom `DnsResolver`)
+  - IP classification (IPv4/IPv6 ranges, alternate notations, zone IDs,
+    IPv4-mapped/translated, 6to4, Teredo, NAT64)
+  - Redirect handling (scheme or origin checks, loop/hop limits, cross-origin
+    header stripping, `Location` resolution)
+  - Resource limits or request/response handling that escapes the documented
+    contract
+- Impact assessment, if you have one (what an attacker could reach or
+  exfiltrate).
+- Do not include real credentials, tokens, or third-party data.
+
+## Supported versions
+
+| Version | Supported |
+|---|---|
+| `0.1.x` (including `v0.1.0-alpha1` / `0.1.0-SNAPSHOT`) | Yes |
+| `main` branch | Yes |
+| Older snapshots/commits | No |
+
+Only the latest `0.1.x` pre-release and current `main` receive security fixes.
+
+## Scope
+
+In scope: vulnerabilities in `qrsl.ssrf.*` that defeat or weaken the library's
+stated protections (address blocklist, DNS pinning, post-connect peer check,
+redirect policy, header stripping, resource bounds, or total/structured error
+handling).
+
+Out of scope:
+- Documented v0.1 limitations in the README (for example ASCII-only URLs,
+  GET/HEAD only, UTF-8 body decoding, Java 21+ requirement, no proxy support).
+- Vulnerabilities in third-party dependencies (Apache HttpClient 5, Clojure,
+  SLF4J). Report those upstream, but tell us if they affect `clj-egress`.
+- Findings that require network-level controls the library explicitly says it
+  does not replace (egress firewall, network segmentation, least-privilege
+  credentials).
+- Reports about the example/demo code that do not affect the library.
+
+## Response process and timeframe
+
+- **Acknowledgment target: within 72 hours** of your private report.
+- We will triage the report, confirm impact and affected versions, and keep you
+  updated on remediation progress.
+- Fixes are prepared privately and released with a security advisory and
+  credit (if you wish) once users have a reasonable opportunity to upgrade.
+- Please allow a reasonable coordination window before public disclosure; we
+  will agree on a disclosure date with you.
+
+## Safe harbor
+
+We welcome good-faith security research conducted against your own local
+instances and test fixtures. Do not test against third-party systems, do not
+exfiltrate data, and do not degrade services. We will not pursue legal action
+for good-faith research that follows this policy.
