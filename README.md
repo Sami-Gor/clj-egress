@@ -2,7 +2,7 @@
 
 <img src="docs/assets/clj-egress-logo.png" alt="clj-egress by QR Labs" width="520">
 
-[![CI](https://github.com/Sami-Gor/clj-egress/actions/workflows/ci.yml/badge.svg)](https://github.com/Sami-Gor/clj-egress/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/Sami-Gor/clj-egress?include_prereleases&label=release)](https://github.com/Sami-Gor/clj-egress/releases) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Runtime: JDK 21+ / Clojure 1.12](https://img.shields.io/badge/runtime-JDK%2021%2B%20%2F%20Clojure%201.12-informational)](#)
+[![CI](https://github.com/Sami-Gor/clj-egress/actions/workflows/ci.yml/badge.svg)](https://github.com/Sami-Gor/clj-egress/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/Sami-Gor/clj-egress?label=release)](https://github.com/Sami-Gor/clj-egress/releases) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Runtime: JDK 21+ / Clojure 1.12](https://img.shields.io/badge/runtime-JDK%2021%2B%20%2F%20Clojure%201.12-informational)](#)
 
 **Fetch user-supplied links without giving users a shortcut into your private network.**
 
@@ -14,7 +14,7 @@ clj-egress is a small Clojure/JVM HTTP client for features that need to fetch un
 
 At connection time, a custom Apache HttpClient 5 DnsResolver validates every address returned for a hostname. The client connects using those same validated addresses rather than resolving the name again. That prevents a DNS answer from changing between the safety check and the connection. The client also checks the connected peer before processing the response in its handler, and removes Authorization, Cookie, and Proxy-Authorization when a redirect crosses origins.
 
-**Project:** Public source at https://github.com/Sami-Gor/clj-egress; `0.1.0-SNAPSHOT` is not published to Clojars.
+**Project:** Public source at https://github.com/Sami-Gor/clj-egress; `0.1.0` is not published to Clojars.
 **Artifact:** `net.qrsl/clj-egress` · **Root namespace:** `qrsl.ssrf` · **Runtime:** Clojure 1.12.8, JDK 21+ (virtual threads), Apache HttpClient 5.6.6.
 
 ---
@@ -30,17 +30,24 @@ From a local checkout — replace `/path/to/clj-egress` with the path to your cl
 {:deps {net.qrsl/clj-egress {:local/root "/path/to/clj-egress"}}}
 ```
 
-Or build and install the snapshot into your local `~/.m2` repository, then depend on it by coordinate:
+Or build and install the release into your local `~/.m2` repository, then depend on it by coordinate:
 
 ```bash
 clojure -T:build install
 ```
 
 ```clojure
-{:deps {net.qrsl/clj-egress {:mvn/version "0.1.0-SNAPSHOT"}}}
+{:deps {net.qrsl/clj-egress {:mvn/version "0.1.0"}}}
 ```
 
-`0.1.0-SNAPSHOT` is not published to Clojars.
+`0.1.0` is not published to Clojars.
+
+Alternatively, use a git dependency pinned to the `v0.1.0` tag and its full commit SHA:
+
+```clojure
+;; Replace <full-sha-of-v0.1.0> with `git rev-parse v0.1.0` from the upstream repository.
+{:deps {net.qrsl/clj-egress {:git/tag "v0.1.0" :git/sha "<full-sha-of-v0.1.0>"}}}
+```
 
 ### Use it
 
@@ -87,8 +94,8 @@ Requires the Clojure CLI and JDK 21+.
 
 ```bash
 clojure -T:build clean    # delete target/
-clojure -T:build jar      # build target/clj-egress-0.1.0-SNAPSHOT.jar (+ pom.xml)
-clojure -T:build install  # install net.qrsl/clj-egress 0.1.0-SNAPSHOT into ~/.m2
+clojure -T:build jar      # build target/clj-egress-0.1.0.jar (+ pom.xml)
+clojure -T:build install  # install net.qrsl/clj-egress 0.1.0 into ~/.m2
 ```
 
 `jar` writes the generated POM to

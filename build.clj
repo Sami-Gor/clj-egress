@@ -3,7 +3,7 @@
   (:require [clojure.tools.build.api :as b]))
 
 (def lib 'net.qrsl/clj-egress)
-(def version "0.1.0-SNAPSHOT")
+(def version "0.1.0")
 (def class-dir "target/classes")
 (def jar-file (format "target/clj-egress-%s.jar" version))
 (def scm-url "https://github.com/Sami-Gor/clj-egress")
@@ -29,7 +29,7 @@
                 :scm {:url scm-url
                       :connection (str "scm:git:" scm-url ".git")
                       :developerConnection (str "scm:git:ssh://git@github.com/Sami-Gor/clj-egress.git")
-                      :tag version}
+                      :tag (str "v" version)}
                 :pom-data [[:description "SSRF-safe HTTP client for Clojure (JVM)"]
                            [:licenses
                             [:license

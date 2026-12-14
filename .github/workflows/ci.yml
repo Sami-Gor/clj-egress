@@ -78,7 +78,7 @@ jobs:
         run: |
           set -euo pipefail
           clojure -T:build jar
-          jar_file=target/clj-egress-0.1.0-SNAPSHOT.jar
+          jar_file=target/clj-egress-0.1.0.jar
           test -s "$jar_file"
           ls -l "$jar_file"
           jar tf "$jar_file" | grep -qx 'META-INF/LICENSE'

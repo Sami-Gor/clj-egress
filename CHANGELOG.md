@@ -5,7 +5,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-## [0.1.0-SNAPSHOT] — 2026-12-14
+## [0.1.0] — 2026-12-14
 
 Initial v0.1 of `clj-egress` (root namespace `qrsl.ssrf`), an SSRF-safe HTTP
 client for Clojure on the JVM.
@@ -56,10 +56,38 @@ client for Clojure on the JVM.
   the local test server; it does not by itself prove that no TCP connection was
   attempted.
 
+### Audit hardening (pre-0.1.0)
+
+- **Address policy:** fixed RFC 6052 NAT64 local-use `64:ff9b:1::/48`
+  embedded-IPv4 extraction (bits 48–63 and 72–87, skipping the `u` octet);
+  added missing IANA IPv6 special-purpose ranges (`2001::/23`, `3fff::/20`,
+  `5f00::/16`, `100:0:0:1::/64`, `fec0::/10`), IPv4-translated
+  `::ffff:0:0:0/96`, `192.88.99.0/24`, and fail-closed u32 bounds for
+  `blocked-ipv4?` / `blocked-ip?`.
+- **Never-throw API boundary:** `request` / `resolve-redirects` return
+  structured errors for closed clients, malformed clients/options/headers/
+  methods, and saturated `Long/MAX_VALUE` budgets; invalid `make-client`
+  options throw clear `ex-info`.
+- **Per-call options:** one effective options map threaded through execution;
+  per-call whitelist; instance-level security options rejected per call;
+  `:max-response-bytes` and `:hop-timeout-ms` honoured.
+- **Header and method hygiene:** RFC 9110 token validation for header names and
+  string-only values (rejects whitespace-padded names), GET/HEAD method
+  allowlist, and `Locale/ROOT` case handling in `client.clj` / `url.clj`.
+- **Deadlines and isolation:** absolute per-hop deadline
+  (`min(budget, hop-timeout)`) with cancellation, explicit `Http1Config` header
+  limits, per-hop blocked-address storage (no shared `blocked-log` race or
+  unbounded growth), validated resolvers (`ifn?` / `Function`), and RFC 3986
+  query-only/fragment-only `Location` resolution.
+- **Packaging and CI:** `LICENSE` shipped at `META-INF/LICENSE` in the JAR;
+  SHA-pinned GitHub Actions and pinned Clojure CLI/clj-kondo versions;
+  least-privilege `permissions`, `timeout-minutes`, `concurrency`;
+  strengthened POM dependency/JAR assertions; 42 tests / 714 assertions.
+
 ### Packaging
 
 - `tools.build` tasks in `build.clj`: `clean`, `jar`, `install`
-  (`clojure -T:build jar` builds `target/clj-egress-0.1.0-SNAPSHOT.jar` with a
-  generated POM carrying MIT license and SCM metadata).
+  (`clojure -T:build jar` builds `target/clj-egress-0.1.0.jar` with a
+  generated POM carrying MIT license and SCM metadata; SCM tag `v0.1.0`).
 - CI workflow at `.github/workflows/ci.yml`: JDK 21 (Temurin), clj-kondo,
   reflection check, full test suite and packaging check.
