@@ -82,11 +82,11 @@ jobs:
           test -s "$jar_file"
           ls -l "$jar_file"
           jar tf "$jar_file" | grep -qx 'META-INF/LICENSE'
-          grep -q '<artifactId>clj-egress</artifactId>' target/classes/META-INF/maven/net.qrsl/clj-egress/pom.xml
+          grep -q '<artifactId>clj-egress</artifactId>' target/classes/META-INF/maven/com.github.Sami-Gor/clj-egress/pom.xml
           python3 - <<'PY'
           import xml.etree.ElementTree as ET
           ns = {'m': 'http://maven.apache.org/POM/4.0.0'}
-          root = ET.parse('target/classes/META-INF/maven/net.qrsl/clj-egress/pom.xml').getroot()
+          root = ET.parse('target/classes/META-INF/maven/com.github.Sami-Gor/clj-egress/pom.xml').getroot()
           deps = [(d.findtext('m:groupId', namespaces=ns), d.findtext('m:artifactId', namespaces=ns))
                   for d in root.findall('m:dependencies/m:dependency', ns)]
           expected = [('org.clojure', 'clojure'),

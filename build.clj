@@ -1,8 +1,8 @@
 (ns build
-  "Build tasks for net.qrsl/clj-egress (tools.build)."
+  "Build tasks for com.github.Sami-Gor/clj-egress (tools.build)."
   (:require [clojure.tools.build.api :as b]))
 
-(def lib 'net.qrsl/clj-egress)
+(def lib 'com.github.Sami-Gor/clj-egress)
 (def version "0.1.0")
 (def class-dir "target/classes")
 (def jar-file (format "target/clj-egress-%s.jar" version))
