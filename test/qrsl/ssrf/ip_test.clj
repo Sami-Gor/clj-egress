@@ -9,7 +9,9 @@
                "127.0.0.0" "127.0.0.1" "127.255.255.255"
                "169.254.0.0" "169.254.169.254" "169.254.255.255"
                "172.16.0.0" "172.31.255.255"
-               "192.0.0.0" "192.0.0.255" "192.0.2.1" "192.168.0.0" "192.168.1.1" "192.168.255.255"
+               "192.0.0.0" "192.0.0.255" "192.0.2.1"
+               "192.88.99.1" "192.88.99.2" "192.88.99.255"
+               "192.168.0.0" "192.168.1.1" "192.168.255.255"
                "198.18.0.0" "198.19.255.255" "198.51.100.1"
                "203.0.113.1"
                "224.0.0.0" "239.255.255.255"
@@ -53,12 +55,26 @@
     (is (= "127.0.0.1" (ip/format-ipv4 2130706433)))
     (is (= "255.255.255.255" (ip/format-ipv4 0xffffffff)))))
 
+(deftest ipv4-u32-bounds-test
+  (testing "out-of-range integers fail closed without throwing"
+    (is (true? (ip/blocked-ip? -1)))
+    (is (true? (ip/blocked-ip? 4294967296)))
+    (is (true? (ip/blocked-ip? 9223372036854775808N)))
+    (is (true? (ip/blocked-ipv4? -1)))
+    (is (true? (ip/blocked-ipv4? 4294967296)))
+    (is (true? (ip/blocked-ipv4? 9223372036854775808N)))
+    (is (true? (ip/blocked-ipv4? 0xffffffff)))
+    (is (true? (ip/blocked-ipv4? 2130706433N)) "in-range BigInt still classifies")
+    (is (false? (ip/blocked-ipv4? 134744072N)) "8.8.8.8 as BigInt is allowed")))
+
 (deftest ipv6-blocklist-test
   (testing "non-global IPv6 ranges are blocked"
     (doseq [s ["::" "::1" "0:0:0:0:0:0:0:1" "fc00::1" "fd12:3456:789a::1"
                "fe80::1" "fe80::1%eth0" "fe80::1%25eth0" "febf::1"
                "ff02::1" "2001:db8::1" "2001:db8:ffff::1"
-               "100::1" "2001:10::1" "2001:20::1"]]
+               "100::1" "100:0:0:1::1" "2001:10::1" "2001:20::1"
+               "2001:2::1" "3fff::1" "5f00::1" "fec0::1"
+               "::ffff:0:127.0.0.1" "::ffff:0:169.254.169.254"]]
       (is (true? (ip/blocked-ip? s)) (str "expected blocked: " s)))
 
     (testing "IPv4-mapped addresses re-check the embedded IPv4"
@@ -79,13 +95,25 @@
       (is (true? (ip/blocked-ip? "[2001::1]")))
       (is (true? (ip/blocked-ip? "2001:0000:4136:e378:8000:63bf:3fff:fdd2"))))
 
-    (testing "NAT64 prefixes re-check the embedded IPv4 (last 4 bytes)"
+    (testing "NAT64 well-known /96 re-checks the embedded IPv4 (last 4 bytes)"
       (is (= 2130706433 (ip/ipv6-embedded-ipv4 (ip/parse-ipv6 "64:ff9b::127.0.0.1"))))
       (is (true? (ip/blocked-ip? "64:ff9b::127.0.0.1")))
       (is (true? (ip/blocked-ip? "64:ff9b::7f00:1")))
-      (is (false? (ip/blocked-ip? "64:ff9b::8.8.8.8")))
-      (is (true? (ip/blocked-ip? "64:ff9b:1::7f00:1")))
-      (is (false? (ip/blocked-ip? "64:ff9b:1::808:808")))))
+      (is (false? (ip/blocked-ip? "64:ff9b::8.8.8.8"))))
+
+    (testing "NAT64 local-use /48 uses RFC 6052 bits 48-63 and 72-87 (skips u octet)"
+      (is (= 2130706433 (ip/ipv6-embedded-ipv4 (ip/parse-ipv6 "64:ff9b:1:7f00:0:100:808:808"))))
+      (is (= 2852039166 (ip/ipv6-embedded-ipv4 (ip/parse-ipv6 "64:ff9b:1:a9fe:a9:fe00:808:808"))))
+      (is (= 134744072 (ip/ipv6-embedded-ipv4 (ip/parse-ipv6 "64:ff9b:1:808:8:800:808:808"))))
+      (is (true? (ip/blocked-ip? "64:ff9b:1:7f00:0:100:808:808")))
+      (is (true? (ip/blocked-ip? "64:ff9b:1:a9fe:a9:fe00:808:808")))
+      (is (false? (ip/blocked-ip? "64:ff9b:1:808:8:800:808:808"))))
+
+    (testing "IPv4-translated ::ffff:0:0:0/96 re-checks the low 32 bits"
+      (is (= 2130706433 (ip/ipv6-embedded-ipv4 (ip/parse-ipv6 "::ffff:0:127.0.0.1"))))
+      (is (true? (ip/blocked-ip? "::ffff:0:127.0.0.1")))
+      (is (true? (ip/blocked-ip? "::ffff:0:169.254.169.254")))
+      (is (false? (ip/blocked-ip? "::ffff:0:8.8.8.8")))))
 
   (testing "global unicast IPv6 addresses are allowed"
     (doseq [s ["2606:4700:4700::1111" "2001:4860:4860::8888" "2a00:1450:4001:81b::200e"

@@ -186,6 +186,7 @@
    "172.16.0.0/12"      ;; RFC 1918
    "192.0.0.0/24"       ;; IETF protocol assignments
    "192.0.2.0/24"       ;; TEST-NET-1
+   "192.88.99.0/24"     ;; deprecated 6to4 relay anycast (RFC 7526)
    "192.168.0.0/16"     ;; RFC 1918
    "198.18.0.0/15"      ;; benchmarking
    "198.51.100.0/24"    ;; TEST-NET-2
@@ -207,29 +208,42 @@
 (defn- loopback-v4? [n]
   (= (long n) 2130706433)) ; 127.0.0.1 only
 
+(defn- u32?
+  "True when `n` is an integer in the unsigned 32-bit IPv4 range."
+  [n]
+  (and (integer? n) (<= 0 n 0xffffffff)))
+
 (defn blocked-ipv4?
   "True when the unsigned 32-bit IPv4 address `n` is non-global (blocked).
-  `nil` and non-integers are treated as blocked (fail closed).
+  `nil`, non-integers, negative numbers, values >= 2^32 and BigInts outside
+  the u32 range are all treated as blocked (fail closed) without throwing.
 
   Options:
     :allow-loopback?  when true, exactly 127.0.0.1 is exempt (test-only)."
   ([n] (blocked-ipv4? n {}))
   ([n opts]
    (cond
-     (not (integer? n)) true
+     (not (u32? n)) true
      (and (:allow-loopback? opts) (loopback-v4? n)) false
      :else (boolean (some (fn [[lo hi]] (<= (long lo) (long n) (long hi)))
                           blocked-v4-ranges)))))
 
 (def ^:private standard-v6-blocked-cidrs
-  ["::/96"          ;; IPv4-compatible (deprecated); includes :: and ::1
-   "fc00::/7"       ;; unique local
-   "fe80::/10"      ;; link-local
-   "ff00::/8"       ;; multicast
-   "100::/64"       ;; discard-only
-   "2001:db8::/32"  ;; documentation
-   "2001:10::/28"   ;; ORCHID (deprecated)
-   "2001:20::/28"]) ;; ORCHIDv2
+  ["::/96"            ;; IPv4-compatible (deprecated); includes :: and ::1
+   "fc00::/7"         ;; unique local
+   "fe80::/10"        ;; link-local
+   "fec0::/10"        ;; deprecated site-local (RFC 3879)
+   "ff00::/8"         ;; multicast
+   "100::/64"         ;; discard-only
+   "100:0:0:1::/64"   ;; dummy IPv6 prefix (RFC 9780)
+   "2001::/23"        ;; IETF protocol assignments (fail closed; includes
+                      ;; Teredo 2001::/32, benchmarking 2001:2::/48,
+                      ;; ORCHID 2001:10::/28 and ORCHIDv2 2001:20::/28)
+   "3fff::/20"        ;; documentation (RFC 9637)
+   "5f00::/16"        ;; SRv6 SIDs (RFC 9602)
+   "2001:db8::/32"    ;; documentation
+   "2001:10::/28"     ;; ORCHID (deprecated; also covered by 2001::/23)
+   "2001:20::/28"])   ;; ORCHIDv2 (also covered by 2001::/23)
 
 (def ^:private standard-v6-blocked
   ;; [value-after-shift len]
@@ -249,6 +263,7 @@
     [(.shiftRight ^BigInteger (groups->bigint (parse-ipv6 prefix)) (- 128 len)) len]))
 
 (def ^:private p-mapped (v6-prefix "::ffff:0:0/96"))
+(def ^:private p-translated (v6-prefix "::ffff:0:0:0/96"))
 (def ^:private p-6to4 (v6-prefix "2002::/16"))
 (def ^:private p-teredo (v6-prefix "2001:0::/32"))
 (def ^:private p-nat64 (v6-prefix "64:ff9b::/96"))
@@ -263,32 +278,44 @@
 (defn- shift-right-80 ^BigInteger [^BigInteger bi]
   (.shiftRight bi 80))
 
+(defn- local-use-nat64-embedded-ipv4
+  "Extract the embedded IPv4 from the NAT64 local-use prefix 64:ff9b:1::/48
+  per RFC 6052 section 2.2: bits 48-63 and 72-87 hold the IPv4 address, and
+  bits 64-71 are the `u` octet and are skipped. With groups g0..g7 the value
+  is (g3 << 16) | ((g4 & 0xff) << 8) | (g5 >>> 8)."
+  [groups]
+  (let [groups (vec groups)
+        g3 (long (nth groups 3))
+        g4 (long (nth groups 4))
+        g5 (long (nth groups 5))]
+    (bit-or (bit-shift-left g3 16)
+            (bit-shift-left (bit-and g4 0xff) 8)
+            (bit-shift-right g5 8))))
+
 (defn ipv6-embedded-ipv4
   "Extract the embedded IPv4 address (as an unsigned 32-bit long) from an
-   IPv4-mapped, NAT64, 6to4 or other 128-bit address. Returns nil when the
-   address has no well-defined embedded IPv4."
+   IPv4-mapped, IPv4-translated, NAT64, 6to4 or other 128-bit address.
+   Returns nil when the address has no well-defined embedded IPv4."
   [groups]
-  (let [^BigInteger bi (groups->bigint groups)]
+  (let [groups (vec groups)
+        ^BigInteger bi (groups->bigint groups)]
     (cond
       (v6-match? bi (first p-mapped) (second p-mapped))
+      (low32-of bi)
+
+      (v6-match? bi (first p-translated) (second p-translated))
       (low32-of bi)
 
       (v6-match? bi (first p-nat64) (second p-nat64))
       (low32-of bi)
 
       (v6-match? bi (first p-nat64-local) (second p-nat64-local))
-      (low32-of bi)
+      (local-use-nat64-embedded-ipv4 groups)
 
       (v6-match? bi (first p-6to4) (second p-6to4))
       (low32-of (shift-right-80 bi))
 
       :else nil)))
-
-(defn- local-use-nat64-embedded-ipv4
-  "For 64:ff9b:1::/48 the embedded IPv4 is the last four bytes, as for the
-  well-known prefix."
-  [^BigInteger bi]
-  (low32-of bi))
 
 (defn- loopback-v6? [groups]
   (and (every? zero? (subvec (vec groups) 0 7))
@@ -299,11 +326,13 @@
   Closes the transition-mechanism gaps:
 
     * IPv4-mapped `::ffff:0:0/96`   -> embedded IPv4 is re-checked
+    * IPv4-translated `::ffff:0:0:0/96` -> low 32 bits re-checked
     * 6to4 `2002::/16`              -> blocked by default (RFC 7526);
                                        with `:allow-public-transition? true`
                                        the embedded IPv4 is re-checked
     * Teredo `2001:0::/32`          -> blocked by default
     * NAT64 `64:ff9b::/96` and `64:ff9b:1::/48` -> embedded IPv4 re-checked
+                                       (RFC 6052 layout, including the u octet)
 
   Options:
     :allow-loopback?           when true, ::1 is exempt (test-only)
@@ -322,13 +351,17 @@
          (v6-match? bi (first p-mapped) (second p-mapped))
          (blocked-ipv4? (low32-of bi) opts)
 
+         ;; IPv4-translated ::ffff:0:0:0/96
+         (v6-match? bi (first p-translated) (second p-translated))
+         (blocked-ipv4? (low32-of bi) opts)
+
          ;; NAT64 well-known prefix 64:ff9b::/96
          (v6-match? bi (first p-nat64) (second p-nat64))
          (blocked-ipv4? (low32-of bi) opts)
 
-         ;; NAT64 local-use prefix 64:ff9b:1::/48
+         ;; NAT64 local-use prefix 64:ff9b:1::/48 (RFC 6052 /48 layout)
          (v6-match? bi (first p-nat64-local) (second p-nat64-local))
-         (blocked-ipv4? (local-use-nat64-embedded-ipv4 bi) opts)
+         (blocked-ipv4? (local-use-nat64-embedded-ipv4 groups) opts)
 
          ;; 6to4 2002::/16
          (v6-match? bi (first p-6to4) (second p-6to4))
