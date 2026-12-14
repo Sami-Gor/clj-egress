@@ -26,6 +26,11 @@ jobs:
           cli: latest
           clj-kondo: latest
 
+      - name: Clojure CLI info
+        run: |
+          clojure -Sdescribe
+          java -version
+
       - name: Cache Maven and Clojure CLI caches
         uses: actions/cache@v6
         with:
@@ -43,9 +48,14 @@ jobs:
       - name: Reflection check
         shell: bash
         run: |
-          set -euo pipefail
+          set -uo pipefail
           output="$(clojure -M -e "(set! *warn-on-reflection* true) (require 'qrsl.ssrf.core :reload-all)" 2>&1)"
+          status=$?
           printf '%s\n' "$output"
+          if [ "$status" -ne 0 ]; then
+            echo "Clojure invocation failed with exit code $status" >&2
+            exit "$status"
+          fi
           if printf '%s\n' "$output" | grep -qi "Reflection warning"; then
             echo "Reflection warnings detected" >&2
             exit 1
