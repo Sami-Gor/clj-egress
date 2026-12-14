@@ -1,6 +1,6 @@
 # Contributing to clj-egress
 
-Thanks for helping improve `clj-egress` (`net.qrsl/clj-egress`).
+Thanks for helping improve `clj-egress` (`io.github.sami-gor/clj-egress`).
 
 ## Requirements
 
@@ -46,7 +46,7 @@ clojure -T:build jar
 ```
 
 This builds `target/clj-egress-0.1.0-SNAPSHOT.jar` and writes the generated POM
-to `target/classes/META-INF/maven/net.qrsl/clj-egress/pom.xml`. To install the
+to `target/classes/META-INF/maven/io.github.sami-gor/clj-egress/pom.xml`. To install the
 snapshot into your local `~/.m2` repository:
 
 ```bash

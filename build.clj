@@ -1,8 +1,9 @@
 (ns build
-  "Build tasks for com.github.Sami-Gor/clj-egress (tools.build)."
-  (:require [clojure.tools.build.api :as b]))
+  "Build tasks for io.github.sami-gor/clj-egress (tools.build)."
+  (:require [clojure.tools.build.api :as b]
+            [deps-deploy.deps-deploy :as dd]))
 
-(def lib 'com.github.Sami-Gor/clj-egress)
+(def lib 'io.github.sami-gor/clj-egress)
 (def version "0.1.0")
 (def class-dir "target/classes")
 (def jar-file (format "target/clj-egress-%s.jar" version))
@@ -55,3 +56,18 @@
               :jar-file jar-file
               :class-dir class-dir})
   (println "Installed" (str lib) version "to local ~/.m2"))
+
+(defn deploy
+  "Build the JAR and deploy it to Clojars.
+
+  Credentials are read from the CLOJARS_USERNAME and CLOJARS_PASSWORD
+  environment variables by deps-deploy."
+  [_]
+  (when-not (and (System/getenv "CLOJARS_USERNAME")
+                 (System/getenv "CLOJARS_PASSWORD"))
+    (throw (ex-info "Set CLOJARS_USERNAME and CLOJARS_PASSWORD to deploy." {})))
+  (jar nil)
+  (dd/deploy {:installer :remote
+              :artifact jar-file
+              :pom-file (b/pom-path {:lib lib :class-dir class-dir})})
+  (println "Deployed" (str lib) version "to Clojars"))

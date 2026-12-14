@@ -17,7 +17,7 @@ At connection time, a custom Apache HttpClient 5 DnsResolver validates every add
 See [docs/attack-walkthrough.md](docs/attack-walkthrough.md) for step-by-step SSRF attack scenarios and the exact fail-closed results.
 
 **Project:** Public source at https://github.com/Sami-Gor/clj-egress; `0.1.0` is not published to Clojars.
-**Artifact:** `net.qrsl/clj-egress` · **Root namespace:** `qrsl.ssrf` · **Runtime:** Clojure 1.12.8, JDK 21+ (virtual threads), Apache HttpClient 5.6.6.
+**Artifact:** `io.github.sami-gor/clj-egress` · **Root namespace:** `qrsl.ssrf` · **Runtime:** Clojure 1.12.8, JDK 21+ (virtual threads), Apache HttpClient 5.6.6.
 
 ---
 
@@ -29,7 +29,7 @@ From a local checkout — replace `/path/to/clj-egress` with the path to your cl
 
 ```clojure
 ;; Checkout-path example
-{:deps {net.qrsl/clj-egress {:local/root "/path/to/clj-egress"}}}
+{:deps {io.github.sami-gor/clj-egress {:local/root "/path/to/clj-egress"}}}
 ```
 
 Or build and install the release into your local `~/.m2` repository, then depend on it by coordinate:
@@ -39,7 +39,7 @@ clojure -T:build install
 ```
 
 ```clojure
-{:deps {net.qrsl/clj-egress {:mvn/version "0.1.0"}}}
+{:deps {io.github.sami-gor/clj-egress {:mvn/version "0.1.0"}}}
 ```
 
 `0.1.0` is not published to Clojars.
@@ -48,7 +48,7 @@ Alternatively, use a git dependency pinned to the `v0.1.0` tag and its full comm
 
 ```clojure
 ;; Replace <full-sha-of-v0.1.0> with `git rev-parse v0.1.0` from the upstream repository.
-{:deps {net.qrsl/clj-egress {:git/tag "v0.1.0" :git/sha "<full-sha-of-v0.1.0>"}}}
+{:deps {io.github.sami-gor/clj-egress {:git/tag "v0.1.0" :git/sha "<full-sha-of-v0.1.0>"}}}
 ```
 
 ### Use it
@@ -97,11 +97,11 @@ Requires the Clojure CLI and JDK 21+.
 ```bash
 clojure -T:build clean    # delete target/
 clojure -T:build jar      # build target/clj-egress-0.1.0.jar (+ pom.xml)
-clojure -T:build install  # install net.qrsl/clj-egress 0.1.0 into ~/.m2
+clojure -T:build install  # install io.github.sami-gor/clj-egress 0.1.0 into ~/.m2
 ```
 
 `jar` writes the generated POM to
-`target/classes/META-INF/maven/net.qrsl/clj-egress/pom.xml` with MIT license
+`target/classes/META-INF/maven/io.github.sami-gor/clj-egress/pom.xml` with MIT license
 metadata and SCM URL `https://github.com/Sami-Gor/clj-egress`. Its only runtime
 dependencies are `org.clojure/clojure` and
 `org.apache.httpcomponents.client5/httpclient5`. The CI workflow at

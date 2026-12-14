@@ -8,5 +8,6 @@
                       org.slf4j/slf4j-nop {:mvn/version "1.7.36"}}
          :main-opts ["-m" "cognitect.test-runner"]
          :exec-fn cognitect.test-runner.api/test}
-  :build {:deps {io.github.clojure/tools.build {:mvn/version "0.10.14"}}
+  :build {:deps {io.github.clojure/tools.build {:mvn/version "0.10.14"}
+                  slipset/deps-deploy {:mvn/version "0.2.5"}}
           :ns-default build}}}
