@@ -2,7 +2,7 @@
 
 <img src="docs/assets/clj-egress-logo.png" alt="clj-egress by QR Labs" width="520">
 
-[![CI](https://github.com/Sami-Gor/clj-egress/actions/workflows/ci.yml/badge.svg)](https://github.com/Sami-Gor/clj-egress/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/Sami-Gor/clj-egress?label=release)](https://github.com/Sami-Gor/clj-egress/releases) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Runtime: JDK 21+ / Clojure 1.12](https://img.shields.io/badge/runtime-JDK%2021%2B%20%2F%20Clojure%201.12-informational)](#)
+[![CI](https://github.com/Sami-Gor/clj-egress/actions/workflows/ci.yml/badge.svg)](https://github.com/Sami-Gor/clj-egress/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/Sami-Gor/clj-egress?label=release)](https://github.com/Sami-Gor/clj-egress/releases) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Sponsor on Ko-fi](https://img.shields.io/badge/Sponsor-Ko--fi-FF5E5B?logo=kofi&logoColor=white)](https://ko-fi.com/skylinelab) [![Runtime: JDK 21+ / Clojure 1.12](https://img.shields.io/badge/runtime-JDK%2021%2B%20%2F%20Clojure%201.12-informational)](#)
 
 **Fetch user-supplied links without giving users a shortcut into your private network.**
 
