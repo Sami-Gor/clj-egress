@@ -1,10 +1,11 @@
-# net.qrsl/ssrf-http — SSRF-safe HTTP client for Clojure (JVM)
+# clj-egress — SSRF-safe HTTP client for Clojure (JVM)
 
 A small, fail-closed HTTP client for Clojure that makes outbound requests to
 untrusted URLs safe against **Server-Side Request Forgery (SSRF)** and **DNS
 rebinding**.
 
-- **Artifact:** `net.qrsl/ssrf-http` (local v0.1, not published)
+- **Artifact:** `net.qrsl/clj-egress` `0.1.0-SNAPSHOT` (local/private, not published)
+- **Repository:** `https://github.com/Sami-Gor/clj-egress` (placeholder; local checkout lives at `~/Projects/ssrf-http`)
 - **Root namespace:** `qrsl.ssrf`
 - **Runtime:** Clojure 1.12.8, JDK 21+ (uses virtual threads), Apache HttpClient 5.6.6
 - **Status:** local/private reference implementation
@@ -73,10 +74,14 @@ Anything unparseable, `nil`, or of an unexpected length is **blocked**
 
 ## 3. Quick start
 
-`deps.edn`:
+`deps.edn` (after `clojure -T:build install`, or use `:local/root` directly):
 
 ```clojure
-{:deps {net.qrsl/ssrf-http {:local/root "/Users/m1/Projects/ssrf-http"}}}
+;; From the local ~/.m2 repository (after `clojure -T:build install`)
+{:deps {net.qrsl/clj-egress {:mvn/version "0.1.0-SNAPSHOT"}}}
+
+;; Or directly from a local checkout
+{:deps {net.qrsl/clj-egress {:local/root "/Users/m1/Projects/ssrf-http"}}}
 ```
 
 ```clojure
@@ -111,8 +116,26 @@ Anything unparseable, `nil`, or of an unexpected length is **blocked**
     (ssrf/close! client)))
 ```
 
-`ssrf-http` uses SLF4J through HttpClient; add any SLF4J binding in your
+`clj-egress` uses SLF4J through HttpClient; add any SLF4J binding in your
 application (the test alias uses `slf4j-nop`).
+
+### Building and packaging
+
+Requires the Clojure CLI and JDK 21+.
+
+```bash
+clojure -T:build clean    # delete target/
+clojure -T:build jar      # build target/clj-egress-0.1.0-SNAPSHOT.jar (+ pom.xml)
+clojure -T:build install  # install net.qrsl/clj-egress 0.1.0-SNAPSHOT into ~/.m2
+```
+
+`jar` writes the generated POM to
+`target/classes/META-INF/maven/net.qrsl/clj-egress/pom.xml` with MIT license
+metadata and SCM URL `https://github.com/Sami-Gor/clj-egress`. Its only runtime
+dependencies are `org.clojure/clojure` and
+`org.apache.httpcomponents.client5/httpclient5`. The CI workflow at
+`.github/workflows/ci.yml` runs clj-kondo, the reflection check, the full test
+suite and this packaging check on JDK 21 (Temurin).
 
 ---
 

@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: Lint, reflection, tests, package (JDK 21)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Clojure CLI and clj-kondo
+        uses: DeLaGuardo/setup-clojure@13.8.0
+        with:
+          clojure: latest
+          clj-kondo: latest
+
+      - name: Cache Maven and Clojure CLI caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.gitlibs
+            .cpcache
+          key: ${{ runner.os }}-clj-${{ hashFiles('deps.edn') }}
+          restore-keys: |
+            ${{ runner.os }}-clj-
+
+      - name: Lint (clj-kondo, fail on any warning or error)
+        run: clj-kondo --lint src test --fail-level warning
+
+      - name: Reflection check
+        shell: bash
+        run: |
+          set -euo pipefail
+          output="$(clojure -M -e "(set! *warn-on-reflection* true) (require 'qrsl.ssrf.core :reload-all)" 2>&1)"
+          printf '%s\n' "$output"
+          if printf '%s\n' "$output" | grep -qi "Reflection warning"; then
+            echo "Reflection warnings detected" >&2
+            exit 1
+          fi
+          echo "No reflection warnings"
+
+      - name: Test suite
+        run: clojure -M:test
+
+      - name: Packaging check (tools.build jar)
+        shell: bash
+        run: |
+          set -euo pipefail
+          clojure -T:build jar
+          test -s target/clj-egress-0.1.0-SNAPSHOT.jar
+          ls -l target/clj-egress-0.1.0-SNAPSHOT.jar
+          grep -q '<artifactId>clj-egress</artifactId>' target/classes/META-INF/maven/net.qrsl/clj-egress/pom.xml
+          echo "JAR and pom.xml verified"
