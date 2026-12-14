@@ -1,88 +1,46 @@
-# clj-egress — SSRF-safe HTTP client for Clojure (JVM)
+# clj-egress
 
-A small, fail-closed HTTP client for Clojure that makes outbound requests to
-untrusted URLs safe against **Server-Side Request Forgery (SSRF)** and **DNS
-rebinding**.
+<img src="docs/assets/clj-egress-logo.png" alt="clj-egress by QR Labs" width="520">
 
-- **Artifact:** `net.qrsl/clj-egress` `0.1.0-SNAPSHOT` (local/private, not published)
-- **Repository:** `https://github.com/Sami-Gor/clj-egress` (placeholder; local checkout lives at `~/Projects/ssrf-http`)
-- **Root namespace:** `qrsl.ssrf`
-- **Runtime:** Clojure 1.12.8, JDK 21+ (uses virtual threads), Apache HttpClient 5.6.6
-- **Status:** local/private reference implementation
+**Fetch user-supplied links without giving users a shortcut into your private network.**
 
----
+When your app previews a link, fetches a feed, or follows a URL from a QR code, it’s your server—not the person who supplied the link—that makes the request. Your server may be able to reach things that person can’t, such as a private dashboard or an internal service. A URL can also look harmless at first and then redirect somewhere private. This kind of abuse is called server-side request forgery (SSRF).
 
-## 1. Why
+clj-egress is a small Clojure/JVM HTTP client for features that need to fetch untrusted links. It checks where each request is going, applies the same checks to every redirect, and limits how long it waits and how much it reads. It supports GET and HEAD; it’s a layer of protection, not a replacement for network-level controls.
 
-Any feature that fetches a user-supplied URL — link unfurling, webhook
-delivery, QR/redirect resolution, screenshot services, feed readers — is an
-SSRF sink unless it validates every hop and pins the DNS answer it validated.
+### How it works
 
-Existing options either validate first and connect later (a TOCTOU window an
-attacker closes with DNS rebinding), or rely on the platform resolver without
-checking every returned address, or miss IPv6 transition mechanisms.
+At connection time, a custom Apache HttpClient 5 DnsResolver validates every address returned for a hostname. The client connects using those same validated addresses rather than resolving the name again. That prevents a DNS answer from changing between the safety check and the connection. The client also checks the connected peer before processing the response in its handler, and removes Authorization, Cookie, and Proxy-Authorization when a redirect crosses origins.
 
-This library closes those gaps:
-
-| Threat | Mitigation |
-|---|---|
-| Direct request to loopback / RFC1918 / metadata IP | IPv4 + IPv6 blocklist checked before any socket opens |
-| Alternate IPv4 spellings (`2130706433`, `0x7f.1`, `0177.0.0.1`, `127.1`) | Parsed to canonical IPv4 by the URL parser, then blocked |
-| IPv4-mapped IPv6 (`::ffff:127.0.0.1`) | Embedded IPv4 extracted and re-checked |
-| 6to4 (`2002::/16`), Teredo (`2001::/32`) | Blocked by default (6to4 may be opted into with `:allow-public-transition?`) |
-| NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`) | Embedded IPv4 extracted and re-checked |
-| IPv6 zone IDs (`fe80::1%25eth0`) | Zone stripped before classification; link-local is blocked |
-| DNS rebinding | Host resolved **once per hop** and **every** address validated inside a custom `DnsResolver` at connect time; the connection uses that same resolution (zero TOCTOU) |
-| Resolver bypass (`HttpHost.getAddress()` / IP literals) | Post-connect peer IP read from `HttpClientContext → EndpointDetails → getRemoteAddress` and re-checked against the blocklist |
-| Redirect to internal target / non-HTTP scheme / loop | Redirects are never handled by HttpClient; manual hop-by-hop loop validates scheme, host and target before connecting |
-| Credential leakage on cross-origin redirect | `Authorization`, `Cookie`, `Proxy-Authorization` stripped when scheme/host/port changes |
-| Slow or oversized responses | Wall-clock budget, per-hop connect/response timeouts, response-byte cap, request cancellation on expiry |
-| Exception leakage | Structured result maps; network/DNS/validation/timeout failures never throw |
+**Project:** Public source at https://github.com/Sami-Gor/clj-egress; `0.1.0-SNAPSHOT` is not published to Clojars.
+**Artifact:** `net.qrsl/clj-egress` · **Root namespace:** `qrsl.ssrf` · **Runtime:** Clojure 1.12.8, JDK 21+ (virtual threads), Apache HttpClient 5.6.6.
 
 ---
 
-## 2. Blocklist
+## Quick start
 
-### IPv4 (all non-global)
+### Add the dependency
 
-`0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10` (CGNAT), `127.0.0.0/8`,
-`169.254.0.0/16` (link-local / cloud metadata), `172.16.0.0/12`, `192.0.0.0/24`,
-`192.0.2.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `198.51.100.0/24`,
-`203.0.113.0/24`, `224.0.0.0/4` (multicast), `240.0.0.0/4` (reserved/broadcast).
-
-### IPv6 (all non-global)
-
-`::/96` (covers `::/128`, `::1/128` and deprecated IPv4-compatible addresses),
-`fc00::/7` (ULA), `fe80::/10` (link-local), `ff00::/8` (multicast),
-`100::/64` (discard-only), `2001:db8::/32` (documentation),
-`2001:10::/28` and `2001:20::/28` (ORCHID).
-
-Transition mechanisms:
-
-| Prefix | Policy |
-|---|---|
-| `::ffff:0:0/96` (IPv4-mapped) | Extract embedded IPv4, re-check against IPv4 blocklist |
-| `2002::/16` (6to4) | **Blocked by default.** With `:allow-public-transition? true`, extract bytes 2–5 and block if non-global |
-| `2001:0000::/32` (Teredo) | **Blocked by default** |
-| `64:ff9b::/96` (NAT64 well-known) | Extract last 4 bytes, re-check against IPv4 blocklist |
-| `64:ff9b:1::/48` (NAT64 local-use) | Extract last 4 bytes, re-check against IPv4 blocklist |
-
-Anything unparseable, `nil`, or of an unexpected length is **blocked**
-(fail closed).
-
----
-
-## 3. Quick start
-
-`deps.edn` (after `clojure -T:build install`, or use `:local/root` directly):
+From a local checkout — replace `/path/to/clj-egress` with the path to your clone:
 
 ```clojure
-;; From the local ~/.m2 repository (after `clojure -T:build install`)
-{:deps {net.qrsl/clj-egress {:mvn/version "0.1.0-SNAPSHOT"}}}
-
-;; Or directly from a local checkout
-{:deps {net.qrsl/clj-egress {:local/root "/Users/m1/Projects/ssrf-http"}}}
+;; Checkout-path example
+{:deps {net.qrsl/clj-egress {:local/root "/path/to/clj-egress"}}}
 ```
+
+Or build and install the snapshot into your local `~/.m2` repository, then depend on it by coordinate:
+
+```bash
+clojure -T:build install
+```
+
+```clojure
+{:deps {net.qrsl/clj-egress {:mvn/version "0.1.0-SNAPSHOT"}}}
+```
+
+`0.1.0-SNAPSHOT` is not published to Clojars.
+
+### Use it
 
 ```clojure
 (require '[qrsl.ssrf.core :as ssrf])
@@ -119,7 +77,9 @@ Anything unparseable, `nil`, or of an unexpected length is **blocked**
 `clj-egress` uses SLF4J through HttpClient; add any SLF4J binding in your
 application (the test alias uses `slf4j-nop`).
 
-### Building and packaging
+---
+
+## Building and packaging
 
 Requires the Clojure CLI and JDK 21+.
 
@@ -139,7 +99,62 @@ suite and this packaging check on JDK 21 (Temurin).
 
 ---
 
-## 4. API
+## Threats covered
+
+`clj-egress` is one layer of protection for fetching user-supplied links; it
+does not make arbitrary URLs safe on its own. Pair it with network-level
+controls such as egress firewalls, network segmentation, and least-privilege
+credentials. It is designed to close these gaps:
+
+| Threat | Mitigation |
+|---|---|
+| Direct request to loopback / RFC1918 / metadata IP | IPv4 + IPv6 blocklist checked before any socket opens |
+| Alternate IPv4 spellings (`2130706433`, `0x7f.1`, `0177.0.0.1`, `127.1`) | Parsed to canonical IPv4 by the URL parser, then blocked |
+| IPv4-mapped IPv6 (`::ffff:127.0.0.1`) | Embedded IPv4 extracted and re-checked |
+| 6to4 (`2002::/16`), Teredo (`2001::/32`) | Blocked by default (6to4 may be opted into with `:allow-public-transition?`) |
+| NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`) | Embedded IPv4 extracted and re-checked |
+| IPv6 zone IDs (`fe80::1%25eth0`) | Zone stripped before classification; link-local is blocked |
+| DNS rebinding | Host resolved **once per hop** and **every** address validated inside a custom `DnsResolver` at connect time; the connection uses that same resolution (no gap between check and connect) |
+| Resolver bypass (`HttpHost.getAddress()` / IP literals) | Post-connect peer IP read from `HttpClientContext → EndpointDetails → getRemoteAddress` and re-checked against the blocklist |
+| Redirect to internal target / non-HTTP scheme / loop | Redirects are never handled by HttpClient; manual hop-by-hop loop validates scheme, host and target before connecting |
+| Credential leakage on cross-origin redirect | `Authorization`, `Cookie`, `Proxy-Authorization` stripped when scheme/host/port changes |
+| Slow or oversized responses | Wall-clock budget, per-hop connect/response timeouts, response-byte cap, request cancellation on expiry |
+| Exception leakage | Structured result maps; network/DNS/validation/timeout failures do not throw |
+
+---
+
+## Address policy
+
+### IPv4 (all non-global)
+
+`0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10` (CGNAT), `127.0.0.0/8`,
+`169.254.0.0/16` (link-local / cloud metadata), `172.16.0.0/12`, `192.0.0.0/24`,
+`192.0.2.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `198.51.100.0/24`,
+`203.0.113.0/24`, `224.0.0.0/4` (multicast), `240.0.0.0/4` (reserved/broadcast).
+
+### IPv6 (all non-global)
+
+`::/96` (covers `::/128`, `::1/128` and deprecated IPv4-compatible addresses),
+`fc00::/7` (ULA), `fe80::/10` (link-local), `ff00::/8` (multicast),
+`100::/64` (discard-only), `2001:db8::/32` (documentation),
+`2001:10::/28` and `2001:20::/28` (ORCHID).
+
+Transition mechanisms:
+
+| Prefix | Policy |
+|---|---|
+| `::ffff:0:0/96` (IPv4-mapped) | Extract embedded IPv4, re-check against IPv4 blocklist |
+| `2002::/16` (6to4) | **Blocked by default.** With `:allow-public-transition? true`, extract bytes 2–5 and block if non-global |
+| `2001:0000::/32` (Teredo) | **Blocked by default** |
+| `64:ff9b::/96` (NAT64 well-known) | Extract last 4 bytes, re-check against IPv4 blocklist |
+| `64:ff9b:1::/48` (NAT64 local-use) | Extract last 4 bytes, re-check against IPv4 blocklist |
+
+Anything unparseable, `nil`, or of an unexpected length is **blocked**
+(fail closed).
+
+---
+
+## API reference
 
 ### `(make-client)` / `(make-client opts)`
 
@@ -214,7 +229,7 @@ Every error map includes `:code`, `:message`, `:hop` (1-based), `:url`, and
 
 ---
 
-## 5. Architecture
+## Architecture
 
 ```
 src/qrsl/ssrf/
@@ -254,7 +269,7 @@ parse/validate URL
 
 ### Relationship to `url-resolver.js` (QRSL)
 
-The hop/redirect contract mirrors `qr-security-lab/src/url-resolver.js`
+The hop/redirect contract mirrors the original QRSL `url-resolver.js`
 (HEAD-first resolution with GET fallback on 405/501, 5 redirects, loop
 detection, structured non-throwing results, explicit redirect loop), with
 these deliberate changes:
@@ -268,14 +283,14 @@ these deliberate changes:
   addresses.
 - Post-connect peer-IP verification is added.
 - 6to4, Teredo, NAT64 and the full IPv4 special-purpose list are closed;
-  the Node resolver let `2002:7f00:1::`, `2001::1` and `64:ff9b:1::…` pass.
+  the earlier Node resolver let `2002:7f00:1::`, `2001::1` and `64:ff9b:1::…` pass.
 - Default total budget is 5000 ms (configurable).
 - Response bodies are capped and can be returned truncated; no unbounded read.
 - Connections are cancelled and closed on budget expiry.
 
 ---
 
-## 6. Verification
+## Verification
 
 Environment: macOS arm64, OpenJDK 21.0.13, Clojure CLI 1.12.8.1686,
 HttpClient 5.6.6 (httpcore5 5.4.4), clj-kondo 2026.12.07.
@@ -309,20 +324,25 @@ The suite includes:
   `budget-ms` enforcement with pool-release / no-leak check, URL validation,
   redirect-to-`javascript:`/loop refusal, `resolve-redirects` HEAD + 405 GET
   fallback, connection-failure totality.
-- **`rebinding_test.clj`** — zero-connection proofs against a local server with
-  an `AtomicLong` request counter (asserted to stay 0), single DNS answers
-  resolving to `127.0.0.1`, mixed `[public, 127.0.0.1]` answers blocked in one
-  lookup, two-hop DNS rebinding (allowed hostname hop 1 → redirect to a
-  hostname resolving to `127.0.0.1`), redirect from an allowed host (`::1`,
-  test-only allowlist) to `127.0.0.1`, exact per-hop lookup counts (1 for a
-  single hop, 1 per hop across a 3-hop redirect, 1 for a HEAD → GET fallback,
-  0 for IP literals and blocked literals), and direct unit coverage of the
-  post-connect peer-IP check.
+- **`rebinding_test.clj`** — zero HTTP requests observed at a local
+  `HttpServer` with an `AtomicLong` request counter (asserted to stay 0),
+  single DNS answers resolving to `127.0.0.1`, mixed `[public, 127.0.0.1]`
+  answers blocked in one lookup, two-hop DNS rebinding (allowed hostname
+  hop 1 → redirect to a hostname resolving to `127.0.0.1`), redirect from an
+  allowed host (`::1`, test-only allowlist) to `127.0.0.1`, exact per-hop
+  lookup counts (1 for a single hop, 1 per hop across a 3-hop redirect, 1 for
+  a HEAD → GET fallback, 0 for IP literals and blocked literals), and direct
+  unit coverage of the post-connect peer-IP check.
 
-### Zero-connection proof (exact output)
+### Local server counter (exact output)
+
+A local `HttpServer` counts requests with an `AtomicLong`. For every blocked
+case below the count stayed at 0 — zero HTTP requests observed. This counter
+measures HTTP requests handled by the local test server; it does not by itself
+prove that no TCP connection was attempted.
 
 ```
-Target: local HttpServer on 127.0.0.1: 52660  (counter starts at 0 )
+Target: local HttpServer on 127.0.0.1: 52865  (counter starts at 0 )
 direct 127.0.0.1                                 code=:ssrf/blocked-ip       ok?=false
 ipv4-mapped [::ffff:127.0.0.1]                   code=:ssrf/blocked-ip       ok?=false
 6to4 [2002:7f00:1::]                             code=:ssrf/blocked-ip       ok?=false
@@ -339,8 +359,8 @@ DNS answer [public, 127.0.0.1] (1 lookup)        code=:ssrf/blocked-ip       ok?
 redirect ::1 (allowed) -> 127.0.0.1              code=:ssrf/blocked-ip       ok?=false
 two-hop rebinding hop1.test -> hop2.test -> 127.0.0.1 code=:ssrf/blocked-ip       ok?=false
   lookups per hop                                {"hop1.test" 1, "hop2.test" 1}
-local server request counter (must be 0): 0
-PASS: zero connections reached the blocked local server
+local server HTTP requests observed (must be 0): 0
+PASS: zero HTTP requests observed by the blocked local server
 ```
 
 ### Static analysis
@@ -367,7 +387,7 @@ $ clojure -M -e '(require (quote [qrsl.ssrf.core :as ssrf])) ... (ssrf/request c
 
 ---
 
-## 7. Limitations (v0.1)
+## Limitations (v0.1)
 
 - **URL subset is deliberately ASCII-only.** Non-ASCII hosts (IDN/punycode)
   and non-ASCII paths are rejected (`:ssrf/invalid-url` / `:ssrf/invalid-host`)
@@ -391,3 +411,5 @@ $ clojure -M -e '(require (quote [qrsl.ssrf.core :as ssrf])) ... (ssrf/request c
   `:resolver` for deterministic tests or a custom DNS path.
 - The 6to4 public-embedded-IPv4 opt-in (`:allow-public-transition?`) is
   non-default and should stay off unless a deployment explicitly needs it.
+- This is a client-side layer of protection, not a substitute for network
+  controls (egress firewall, network segmentation, restricted credentials).
