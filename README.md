@@ -31,7 +31,7 @@ This library closes those gaps:
 | 6to4 (`2002::/16`), Teredo (`2001::/32`) | Blocked by default (6to4 may be opted into with `:allow-public-transition?`) |
 | NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`) | Embedded IPv4 extracted and re-checked |
 | IPv6 zone IDs (`fe80::1%25eth0`) | Zone stripped before classification; link-local is blocked |
-| DNS rebinding | Host resolved and **every** address validated inside a custom `DnsResolver` at connect time; the connection uses that same resolution (zero TOCTOU) |
+| DNS rebinding | Host resolved **once per hop** and **every** address validated inside a custom `DnsResolver` at connect time; the connection uses that same resolution (zero TOCTOU) |
 | Resolver bypass (`HttpHost.getAddress()` / IP literals) | Post-connect peer IP read from `HttpClientContext → EndpointDetails → getRemoteAddress` and re-checked against the blocklist |
 | Redirect to internal target / non-HTTP scheme / loop | Redirects are never handled by HttpClient; manual hop-by-hop loop validates scheme, host and target before connecting |
 | Credential leakage on cross-origin redirect | `Authorization`, `Cookie`, `Proxy-Authorization` stripped when scheme/host/port changes |
@@ -122,7 +122,7 @@ application (the test alias uses `slf4j-nop`).
 
 | Option | Default | Meaning |
 |---|---|---|
-| `:resolver` | `InetAddress/getAllByName` | `(fn [host] -> seq of InetAddress or IP-literal strings)`. Called at pre-check and again at connect time |
+| `:resolver` | `InetAddress/getAllByName` | `(fn [host] -> seq of InetAddress or IP-literal strings)`. Called exactly once per hop, at connect time inside the pinning `DnsResolver` |
 | `:max-redirects` | `5` | Redirects followed before `:ssrf/too-many-redirects` |
 | `:budget-ms` | `5000` | Total wall-clock budget per call |
 | `:hop-timeout-ms` | `2000` | Per-hop connect/socket/response timeout |
@@ -171,7 +171,7 @@ Closes the client and shuts down its executor. Idempotent.
 
 | Code | Meaning |
 |---|---|
-| `:ssrf/blocked-ip` | Host/IP/redirect target is non-global (pre-check, DNS answer, or connect-time resolver) |
+| `:ssrf/blocked-ip` | IP literal or any DNS answer is non-global (blocked by the literal gate or the connect-time resolver) |
 | `:ssrf/peer-blocked-ip` | Post-connect peer address failed the blocklist |
 | `:ssrf/dns-failure` | DNS returned empty/unusable answers or failed |
 | `:ssrf/invalid-url` | Not a parsable absolute http/https URL |
@@ -215,10 +215,13 @@ Request flow for one hop:
 
 ```
 parse/validate URL
-  └─ pre-check host: IP literal → blocklist; hostname → resolver → every answer
-       └─ build request (Connection: close, Accept-Encoding: identity)
-            └─ HC5 connect: custom DnsResolver resolves AGAIN, validates all,
-               throws UnknownHostException before any socket if blocked
+  └─ pure literal gate: IP literal → blocklist; hostnames pass through with
+     NO DNS lookup (blocked literals never reach DNS or HC5)
+       └─ build request (Connection: close, Accept-Encoding: identity,
+          connection reuse disabled: one fresh connection per hop)
+            └─ HC5 connect: custom DnsResolver resolves ONCE per hop, validates
+               every answer, throws UnknownHostException before any socket if
+               blocked (this is the only DNS lookup for the hop)
                  └─ response handler: read peer IP from EndpointDetails,
                     re-check blocklist (post-connect verification)
                       └─ status/Location: final response (bounded body read)
@@ -233,8 +236,13 @@ The hop/redirect contract mirrors `qr-security-lab/src/url-resolver.js`
 detection, structured non-throwing results, explicit redirect loop), with
 these deliberate changes:
 
-- DNS answers are validated **inside** the HttpClient `DnsResolver` (the same
-  resolution the socket uses), not only in a pre-check.
+- There is no pre-connect DNS lookup. Each hop performs **exactly one DNS
+  resolution**, inside the HttpClient `DnsResolver` at connect time (the same
+  resolution the socket uses); every returned address is validated. IP
+  literals are checked purely before HC5 is invoked. Connection reuse is
+  disabled so each hop opens a fresh connection and resolves once; a
+  HEAD → GET fallback within the same hop reuses that hop's validated
+  addresses.
 - Post-connect peer-IP verification is added.
 - 6to4, Teredo, NAT64 and the full IPv4 special-purpose list are closed;
   the Node resolver let `2002:7f00:1::`, `2001::1` and `64:ff9b:1::…` pass.
@@ -262,7 +270,7 @@ Testing qrsl.ssrf.rebinding-test
 
 Testing qrsl.ssrf.ssrf-test
 
-Ran 20 tests containing 311 assertions.
+Ran 22 tests containing 337 assertions.
 0 failures, 0 errors.
 ```
 
@@ -279,27 +287,35 @@ The suite includes:
   redirect-to-`javascript:`/loop refusal, `resolve-redirects` HEAD + 405 GET
   fallback, connection-failure totality.
 - **`rebinding_test.clj`** — zero-connection proofs against a local server with
-  an `AtomicLong` request counter (asserted to stay 0), DNS rebinding mock
-  (public first lookup → `127.0.0.1` at connect time), mixed public/private
-  DNS answers, redirect from an allowed host (`::1`, test-only allowlist) to
-  `127.0.0.1`, and direct unit coverage of the post-connect peer-IP check.
+  an `AtomicLong` request counter (asserted to stay 0), single DNS answers
+  resolving to `127.0.0.1`, mixed `[public, 127.0.0.1]` answers blocked in one
+  lookup, two-hop DNS rebinding (allowed hostname hop 1 → redirect to a
+  hostname resolving to `127.0.0.1`), redirect from an allowed host (`::1`,
+  test-only allowlist) to `127.0.0.1`, exact per-hop lookup counts (1 for a
+  single hop, 1 per hop across a 3-hop redirect, 1 for a HEAD → GET fallback,
+  0 for IP literals and blocked literals), and direct unit coverage of the
+  post-connect peer-IP check.
 
 ### Zero-connection proof (exact output)
 
 ```
-Target: local HttpServer on 127.0.0.1: 52524  (counter starts at 0 )
-direct 127.0.0.1                           code=:ssrf/blocked-ip       ok?=false
-ipv4-mapped [::ffff:127.0.0.1]             code=:ssrf/blocked-ip       ok?=false
-6to4 [2002:7f00:1::]                       code=:ssrf/blocked-ip       ok?=false
-teredo [2001::1]                           code=:ssrf/blocked-ip       ok?=false
-nat64 [64:ff9b::127.0.0.1]                 code=:ssrf/blocked-ip       ok?=false
-decimal 2130706433                         code=:ssrf/blocked-ip       ok?=false
-hex 0x7f000001                             code=:ssrf/blocked-ip       ok?=false
-octal 0177.0.0.1                           code=:ssrf/blocked-ip       ok?=false
-shorthand 127.1                            code=:ssrf/blocked-ip       ok?=false
-localhost -> 127.0.0.1 (resolver)          code=:ssrf/blocked-ip       ok?=false
-DNS rebinding mock (public -> 127.0.0.1)   code=:ssrf/blocked-ip       ok?=false
-redirect ::1 (allowed) -> 127.0.0.1        code=:ssrf/blocked-ip       ok?=false
+Target: local HttpServer on 127.0.0.1: 52660  (counter starts at 0 )
+direct 127.0.0.1                                 code=:ssrf/blocked-ip       ok?=false
+ipv4-mapped [::ffff:127.0.0.1]                   code=:ssrf/blocked-ip       ok?=false
+6to4 [2002:7f00:1::]                             code=:ssrf/blocked-ip       ok?=false
+teredo [2001::1]                                 code=:ssrf/blocked-ip       ok?=false
+nat64 [64:ff9b::127.0.0.1]                       code=:ssrf/blocked-ip       ok?=false
+decimal 2130706433                               code=:ssrf/blocked-ip       ok?=false
+hex 0x7f000001                                   code=:ssrf/blocked-ip       ok?=false
+octal 0177.0.0.1                                 code=:ssrf/blocked-ip       ok?=false
+shorthand 127.1                                  code=:ssrf/blocked-ip       ok?=false
+localhost -> 127.0.0.1 (1 lookup)                code=:ssrf/blocked-ip       ok?=false
+  resolver call count for the blocked hostname   lookups=1
+DNS answer [public, 127.0.0.1] (1 lookup)        code=:ssrf/blocked-ip       ok?=false
+  resolver call count for the mixed answer       lookups=1
+redirect ::1 (allowed) -> 127.0.0.1              code=:ssrf/blocked-ip       ok?=false
+two-hop rebinding hop1.test -> hop2.test -> 127.0.0.1 code=:ssrf/blocked-ip       ok?=false
+  lookups per hop                                {"hop1.test" 1, "hop2.test" 1}
 local server request counter (must be 0): 0
 PASS: zero connections reached the blocked local server
 ```
@@ -308,7 +324,7 @@ PASS: zero connections reached the blocked local server
 
 ```
 $ clj-kondo --lint src test
-linting took 113ms, errors: 0, warnings: 0
+linting took 110ms, errors: 0, warnings: 0
 ```
 
 Reflection check (not a required gate):
@@ -346,8 +362,9 @@ $ clojure -M -e '(require (quote [qrsl.ssrf.core :as ssrf])) ... (ssrf/request c
   lower-cased; duplicate headers are joined with `", "`.
 - **Java 21+** is required (virtual-thread executor). The code uses JDK 21
   APIs (`Executors/newVirtualThreadPerTaskExecutor`).
-- **No DNS cache**; each hop resolves twice by design (pre-check + at connect
-  time), both validated. Inject `:resolver` for deterministic tests or a
-  custom DNS path.
+- **No cross-hop DNS cache.** Each hop resolves exactly once, inside the
+  connect-time `DnsResolver`; there is no pre-connect lookup. Within a single
+  hop the validated answer is reused for a HEAD → GET fallback. Inject
+  `:resolver` for deterministic tests or a custom DNS path.
 - The 6to4 public-embedded-IPv4 opt-in (`:allow-public-transition?`) is
   non-default and should stay off unless a deployment explicitly needs it.

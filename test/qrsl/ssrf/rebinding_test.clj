@@ -119,30 +119,30 @@
 (deftest dns-rebinding-test
   (let [port (blocked-port)
         before (.get counter)]
-    (testing "resolver returns a public IP on the first lookup and 127.0.0.1 on the second"
+    (testing "a hostname whose single answer is 127.0.0.1 is blocked with exactly one lookup"
       (let [calls (atom 0)
             resolver (fn [_]
-                       (let [n (swap! calls inc)]
-                         (if (= 1 n)
-                           [(InetAddress/getByName "93.184.216.34")]
-                           [(InetAddress/getByName "127.0.0.1")])))
+                       (swap! calls inc)
+                       [(InetAddress/getByName "127.0.0.1")])
             r (with-client {:resolver resolver :budget-ms 2000 :hop-timeout-ms 500}
                 (fn [c] (ssrf/request c (str "http://rebind.test:" port "/"))))]
-        (is (false? (:ok? r)))
+        (is (false? (:ok? r)) (pr-str r))
         (is (= :ssrf/blocked-ip (get-in r [:error :code])) (pr-str r))
         (is (= "127.0.0.1" (get-in r [:error :address])))
-        (is (>= @calls 2) "DNS must be consulted at connect time, not only in the pre-check")))
+        (is (= 1 @calls) "strictly one DNS lookup per hop (no pre-check lookup)")))
 
-    (testing "a DNS answer set mixing a public and a private address is refused"
-      (let [r (assert-blocked
-               {:resolver (fn [_] [(InetAddress/getByName "93.184.216.34")
-                                   (InetAddress/getByName "127.0.0.1")])}
-               (str "http://mixed.test:" port "/"))]
-        (is (= "127.0.0.1" (get-in r [:error :address])))))
-
-    (testing "a rebinding resolver that returns loopback first is refused before connecting"
-      (assert-blocked {:resolver (fn [_] [(InetAddress/getByName "127.0.0.1")])}
-                      (str "http://private.test:" port "/")))
+    (testing "a single DNS answer mixing a public and a private address is refused in one lookup"
+      (let [calls (atom 0)
+            resolver (fn [_]
+                       (swap! calls inc)
+                       [(InetAddress/getByName "93.184.216.34")
+                        (InetAddress/getByName "127.0.0.1")])
+            r (with-client {:resolver resolver :budget-ms 2000 :hop-timeout-ms 500}
+                (fn [c] (ssrf/request c (str "http://mixed.test:" port "/"))))]
+        (is (false? (:ok? r)) (pr-str r))
+        (is (= :ssrf/blocked-ip (get-in r [:error :code])) (pr-str r))
+        (is (= "127.0.0.1" (get-in r [:error :address])))
+        (is (= 1 @calls))))
 
     (testing "counter is strictly zero after every rebinding case"
       (is (= before (.get counter))))))
@@ -230,3 +230,124 @@
         (is (not (:peer-blocked r)))
         (is (= 200 (:status r)))
         (is (= "127.0.0.1" (:peer-address r)))))))
+
+;; ---------------------------------------------------------------------------
+;; Exactly one DNS lookup per hop
+;; ---------------------------------------------------------------------------
+
+(deftest one-dns-lookup-per-hop-test
+  (let [before (.get counter)
+        srv (ts/start-server
+             "127.0.0.1"
+             (fn [ex]
+               (let [p (ts/path ex)]
+                 (cond
+                   (= p "/ok") (ts/send-response ex 200 "hello")
+                   (= p "/r1") (ts/send-redirect ex 302 "/r2")
+                   (= p "/r2") (ts/send-redirect ex 302 "/ok")
+                   (= p "/head-405") (if (= "HEAD" (.getRequestMethod ex))
+                                       (ts/send-response ex 405 "")
+                                       (ts/send-response ex 200 "fallback"))
+                   :else (ts/send-response ex 404 "not found")))))
+        calls (atom 0)
+        resolver (fn [_]
+                   (swap! calls inc)
+                   [(InetAddress/getByName "127.0.0.1")])
+        c (ssrf/make-client {:allow-loopback? true
+                             :resolver resolver
+                             :budget-ms 3000
+                             :hop-timeout-ms 1000})]
+    (try
+      (let [base (str "http://a.test:" (:port srv))]
+        (testing "normal hostname request performs exactly 1 DNS lookup"
+          (reset! calls 0)
+          (let [r (ssrf/request c (str base "/ok"))]
+            (is (true? (:ok? r)) (pr-str r))
+            (is (= 1 (count (:hops r))))
+            (is (= 1 @calls) "one DNS lookup for a one-hop request")))
+
+        (testing "multi-hop redirect performs 1 lookup per hop"
+          (reset! calls 0)
+          (let [r (ssrf/request c (str base "/r1"))]
+            (is (true? (:ok? r)) (pr-str r))
+            (is (= 3 (count (:hops r))))
+            (is (= 3 @calls) "three hops, three lookups: strictly one per hop")))
+
+        (testing "HEAD -> GET fallback within one hop still performs 1 lookup"
+          (reset! calls 0)
+          (let [r (ssrf/resolve-redirects c (str base "/head-405"))]
+            (is (true? (:ok? r)) (pr-str r))
+            (is (= 200 (:status r)))
+            (is (= "GET" (get-in r [:hops 0 :method])))
+            (is (= 1 @calls) "the fallback reuses the hop's validated resolution")))
+
+        (testing "IP literals never reach DNS"
+          (reset! calls 0)
+          (let [r (ssrf/request c (str "http://127.0.0.1:" (:port srv) "/ok"))]
+            (is (true? (:ok? r)) (pr-str r))
+            (is (= 0 @calls)))))
+
+      (testing "a blocked IP literal is refused before DNS or HC5"
+        (reset! calls 0)
+        (let [r (with-client {:resolver resolver
+                              :budget-ms 2000
+                              :hop-timeout-ms 500}
+                   (fn [c2] (ssrf/request c2 (str "http://127.0.0.1:" (:port srv) "/ok"))))]
+          (is (false? (:ok? r)))
+          (is (= :ssrf/blocked-ip (get-in r [:error :code])))
+          (is (= 0 @calls) "blocked literal never triggers a DNS lookup")))
+
+      (testing "the blocked server counter is still zero"
+        (is (= before (.get counter))))
+      (finally
+        (ssrf/close! c)
+        (ts/stop-server srv)))))
+
+;; ---------------------------------------------------------------------------
+;; DNS rebinding across two hops
+;; ---------------------------------------------------------------------------
+
+(deftest two-hop-dns-rebinding-test
+  (let [port-b (blocked-port)
+        before (.get counter)
+        started (atom nil)]
+    (try
+      ;; Hop 1 is an allowed host (bound on ::1 or the host's LAN address).
+      (doseq [host (candidate-bind-hosts)
+              :when (nil? @started)]
+        (let [state (try-start-server
+                     host
+                     (fn [ex]
+                       (ts/send-redirect ex 302 (str "http://hop2.test:" port-b "/"))))]
+          (when state (reset! started state))))
+      (is (some? @started) "could not bind an allowed test host")
+      (when @started
+        (let [{:keys [host port]} @started
+              calls (atom {"hop1.test" 0 "hop2.test" 0})
+              resolver (fn [h]
+                         (swap! calls update h (fnil inc 0))
+                         [(InetAddress/getByName
+                           (case h
+                             "hop1.test" host
+                             "hop2.test" "127.0.0.1"
+                             h))])
+              c (ssrf/make-client {:allow-addresses #{host}
+                                   :resolver resolver
+                                   :budget-ms 3000
+                                   :hop-timeout-ms 1000})
+              r (try (ssrf/request c (str "http://hop1.test:" port "/redirect"))
+                     (finally (ssrf/close! c)))]
+          (is (false? (:ok? r)) (pr-str r))
+          (is (= :ssrf/blocked-ip (get-in r [:error :code])) (pr-str r))
+          (is (= "127.0.0.1" (get-in r [:error :address])))
+          (is (= 2 (get-in r [:error :hop])) "blocked on hop 2")
+          (is (= (str "http://hop2.test:" port-b "/") (get-in r [:error :url])))
+          (is (= 2 (count (:hops r))))
+          (is (= 302 (get-in r [:hops 0 :status])))
+          (is (true? (get-in r [:hops 1 :blocked])))
+          (is (= 1 (get @calls "hop1.test")) "one lookup for hop 1")
+          (is (= 1 (get @calls "hop2.test")) "one lookup for hop 2")
+          (is (= 2 (reduce + (vals @calls))) "strictly one lookup per hop")
+          (is (= before (.get counter)) "127.0.0.1 received zero connections via the rebinding hop")))
+      (finally
+        (when @started (ts/stop-server @started))))))

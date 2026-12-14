@@ -35,8 +35,8 @@
            (org.apache.hc.client5.http.impl.io PoolingHttpClientConnectionManagerBuilder)
            (org.apache.hc.client5.http.protocol HttpClientContext)
            (org.apache.hc.core5.http ClassicHttpRequest ClassicHttpResponse
-                                    EndpointDetails HttpEntity Header
-                                    HttpMessage)
+                                    ConnectionReuseStrategy EndpointDetails
+                                    HttpEntity Header HttpMessage)
            (org.apache.hc.core5.http.io HttpClientResponseHandler SocketConfig)
            (org.apache.hc.core5.http.protocol HttpContext)
            (org.apache.hc.core5.util Timeout)))
@@ -114,10 +114,13 @@
     (catch Throwable t
       {:ok? false :message (or (.getMessage t) (.getName (class t)))})))
 
-(defn- check-host
-  "Pre-connection validation of a parsed URL's host. Resolves hostnames and
-  requires every returned address to pass the blocklist."
-  [resolver opts host ip-info]
+(defn- check-literal-host
+  "Pure pre-connection check for IP-literal hosts.
+
+  Non-global IP literals are rejected here, before any DNS lookup or
+  HttpClient call. Hostnames pass through untouched: they are resolved and
+  validated exactly once, inside the pinning DnsResolver at connect time."
+  [opts host ip-info]
   (if ip-info
     (let [addr (literal-inet-address host)]
       (cond
@@ -127,17 +130,15 @@
         {:ok? false :error {:code :ssrf/blocked-ip
                             :message (str "blocked non-public destination " host)
                             :address (.getHostAddress addr)}}
-        :else {:ok? true :addresses [addr]}))
-    (let [res (resolve-host resolver host)]
-      (if-not (:ok? res)
-        {:ok? false :error {:code :ssrf/dns-failure
-                            :message (str "DNS resolution failed for " host
-                                          (when-let [m (:message res)] (str ": " m)))}}
-        (if-let [^InetAddress bad (first (filter #(address-blocked? % opts) (:addresses res)))]
-          {:ok? false :error {:code :ssrf/blocked-ip
-                              :message (str "blocked non-public destination " host " -> " (.getHostAddress bad))
-                              :address (.getHostAddress bad)}}
-          {:ok? true :addresses (:addresses res)})))))
+        :else {:ok? true}))
+    {:ok? true}))
+
+(def ^:dynamic *hop-resolution-cache*
+  "Per-hop cache of validated DNS results, bound on the thread executing a
+  hop. HC5's DnsResolver consults it so a HEAD -> GET fallback within the same
+  hop reuses the already validated addresses instead of resolving twice.
+  Never shared across hops or requests."
+  nil)
 
 (defn- pinning-dns-resolver
   "A DnsResolver that resolves and validates every address at connect time.
@@ -148,15 +149,24 @@
   (reify DnsResolver
     (resolve [_ host]
       (let [host (str host)
-            res (try
-                  (if (ip/parse-ip host)
-                    (let [addr (literal-inet-address host)]
-                      (if addr
-                        {:ok? true :addresses [addr]}
-                        {:ok? false :message "unparseable IP literal"}))
-                    (resolve-host resolver host))
-                  (catch Throwable t
-                    {:ok? false :message (or (.getMessage t) "resolver failure")}))]
+            cache *hop-resolution-cache*
+            cached (when cache (get @cache host))
+            res (if cached
+                  cached
+                  (let [r (try
+                            (if (ip/parse-ip host)
+                              (let [addr (literal-inet-address host)]
+                                (if addr
+                                  {:ok? true :addresses [addr]}
+                                  {:ok? false :message "unparseable IP literal"}))
+                              (resolve-host resolver host))
+                            (catch Throwable t
+                              {:ok? false :message (or (.getMessage t) "resolver failure")}))]
+                    (when (and cache
+                               (:ok? r)
+                               (not-any? #(address-blocked? % opts) (:addresses r)))
+                      (swap! cache assoc host r))
+                    r))]
         (if-not (:ok? res)
           (throw (UnknownHostException. (str "DNS resolution failed for " host)))
           (if-let [^InetAddress bad (first (filter #(address-blocked? % opts) (:addresses res)))]
@@ -166,6 +176,14 @@
                       (str "blocked non-public destination " host " -> " (.getHostAddress bad)))))
             (into-array InetAddress (:addresses res))))))
     (resolveCanonicalHostname [_ host] (str host))))
+
+(defn- no-connection-reuse
+  "ConnectionReuseStrategy that never reuses a connection. Each hop opens a
+  fresh connection, which means every hop goes through the pinning DnsResolver
+  exactly once and never inherits a previously validated socket."
+  []
+  (reify ConnectionReuseStrategy
+    (keepAlive [_ _request _response _context] false)))
 
 ;; ---------------------------------------------------------------------------
 ;; Client construction
@@ -234,6 +252,7 @@
                          (.disableCookieManagement)
                          (.disableContentCompression)
                          (.disableAuthCaching)
+                         (.setConnectionReuseStrategy (no-connection-reuse))
                          (.setDefaultRequestConfig default-request-config)
                          (.setUserAgent ^String (:user-agent opts))
                          (.build))
@@ -425,8 +444,9 @@
 
 (defn- execute-hop
   "Execute one HTTP request for one hop. Returns
-  {:ok? true :response {...}} or {:ok? false :error {...}}."
-  [client cur method headers deadline-ms resolve-only?]
+  {:ok? true :response {...}} or {:ok? false :error {...}}.
+  `hop-cache` is the per-hop DNS cache (see *hop-resolution-cache*)."
+  [client cur method headers deadline-ms resolve-only? hop-cache]
   (let [opts (:opts client)
         now (System/currentTimeMillis)
         remaining (- deadline-ms now)
@@ -446,10 +466,11 @@
             fut (try
                   (.submit executor
                            ^Callable (fn []
-                                       (.execute ^CloseableHttpClient (:client client)
-                                                 ^ClassicHttpRequest req
-                                                 ^HttpContext ctx
-                                                 ^HttpClientResponseHandler handler)))
+                                       (binding [*hop-resolution-cache* hop-cache]
+                                         (.execute ^CloseableHttpClient (:client client)
+                                                   ^ClassicHttpRequest req
+                                                   ^HttpContext ctx
+                                                   ^HttpClientResponseHandler handler))))
                   (catch Exception e
                     (throw (ex-info "submit failed" {:type ::submit} e))))]
         (try
@@ -478,14 +499,16 @@
 
 (defn- execute-hop-with-fallback
   "For `resolve-redirects`, a HEAD that receives 405/501 is retried with GET
-  (destination resolution only, body discarded)."
+  (destination resolution only, body discarded). Both attempts share one
+  per-hop DNS cache, so the hop still performs a single DNS resolution."
   [client cur method headers deadline-ms resolve-only?]
-  (let [r (execute-hop client cur method headers deadline-ms resolve-only?)]
+  (let [hop-cache (atom {})
+        r (execute-hop client cur method headers deadline-ms resolve-only? hop-cache)]
     (if (and (:ok? r)
              resolve-only?
              (= "HEAD" method)
              (contains? #{405 501} (get-in r [:response :status])))
-      (execute-hop client cur "GET" headers deadline-ms true)
+      (execute-hop client cur "GET" headers deadline-ms true hop-cache)
       r)))
 
 (defn- next-method [status method]
@@ -525,7 +548,6 @@
                              "HEAD"
                              (let [m (or (:method call-opts) :get)]
                                (str/upper-case (if (keyword? m) (name m) (str m)))))
-            resolver (:resolver client)
             allow-opts call-opts]
         (loop [cur (:url parsed-res)
                hops []
@@ -548,7 +570,7 @@
                             hops href {})
 
               :else
-              (let [gate (check-host resolver allow-opts (:host cur) (:ip cur))]
+              (let [gate (check-literal-host allow-opts (:host cur) (:ip cur))]
                 (if-not (:ok? gate)
                   (let [e (:error gate)]
                     {:ok? false
