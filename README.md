@@ -14,6 +14,12 @@ clj-egress is a small Clojure/JVM HTTP client for features that need to fetch un
 
 At connection time, a custom Apache HttpClient 5 DnsResolver validates every address returned for a hostname. The client connects using those same validated addresses rather than resolving the name again. That prevents a DNS answer from changing between the safety check and the connection. The client also checks the connected peer before processing the response in its handler, and removes Authorization, Cookie, and Proxy-Authorization when a redirect crosses origins.
 
+  <p align="center">
+    <img src="docs/assets/dns-rebinding.png" alt="DNS rebinding attack: the same hostname resolves to a public IP first and a private IP on the second lookup" width="800">
+  </p>
+
+  *DNS rebinding: a hostname resolves to a public IP at first and to a private IP on a later lookup. clj-egress resolves the name once, checks the IP, and connects to that exact IP.*
+
 See [docs/attack-walkthrough.md](docs/attack-walkthrough.md) for step-by-step SSRF attack scenarios and the exact fail-closed results.
 
 **Project:** Public source at https://github.com/Sami-Gor/clj-egress.
