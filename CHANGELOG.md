@@ -3,9 +3,9 @@
 All notable changes to `io.github.sami-gor/clj-egress` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.1.0] — 2026-12-15
 
-## [0.1.0] — 2026-12-14
+Published to Clojars as `io.github.sami-gor/clj-egress` `0.1.0` on 2026-12-15.
 
 Initial v0.1 of `clj-egress` (root namespace `qrsl.ssrf`), an SSRF-safe HTTP
 client for Clojure on the JVM.

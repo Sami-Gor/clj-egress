@@ -2,7 +2,7 @@
 
 <img src="docs/assets/clj-egress-logo.png" alt="clj-egress by QR Labs" width="520">
 
-[![CI](https://github.com/Sami-Gor/clj-egress/actions/workflows/ci.yml/badge.svg)](https://github.com/Sami-Gor/clj-egress/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/Sami-Gor/clj-egress?label=release)](https://github.com/Sami-Gor/clj-egress/releases) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Sponsor on Ko-fi](https://img.shields.io/badge/Sponsor-Ko--fi-FF5E5B?logo=kofi&logoColor=white)](https://ko-fi.com/skylinelab) [![Runtime: JDK 21+ / Clojure 1.12](https://img.shields.io/badge/runtime-JDK%2021%2B%20%2F%20Clojure%201.12-informational)](#)
+[![CI](https://github.com/Sami-Gor/clj-egress/actions/workflows/ci.yml/badge.svg)](https://github.com/Sami-Gor/clj-egress/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/Sami-Gor/clj-egress?label=release)](https://github.com/Sami-Gor/clj-egress/releases) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Clojars Project](https://img.shields.io/clojars/v/io.github.sami-gor/clj-egress.svg)](https://clojars.org/io.github.sami-gor/clj-egress) [![Sponsor on Ko-fi](https://img.shields.io/badge/Sponsor-Ko--fi-FF5E5B?logo=kofi&logoColor=white)](https://ko-fi.com/skylinelab) [![Runtime: JDK 21+ / Clojure 1.12](https://img.shields.io/badge/runtime-JDK%2021%2B%20%2F%20Clojure%201.12-informational)](#)
 
 **Fetch user-supplied links without giving users a shortcut into your private network.**
 
@@ -16,7 +16,7 @@ At connection time, a custom Apache HttpClient 5 DnsResolver validates every add
 
 See [docs/attack-walkthrough.md](docs/attack-walkthrough.md) for step-by-step SSRF attack scenarios and the exact fail-closed results.
 
-**Project:** Public source at https://github.com/Sami-Gor/clj-egress; `0.1.0` is not published to Clojars.
+**Project:** Public source at https://github.com/Sami-Gor/clj-egress.
 **Artifact:** `io.github.sami-gor/clj-egress` · **Root namespace:** `qrsl.ssrf` · **Runtime:** Clojure 1.12.8, JDK 21+ (virtual threads), Apache HttpClient 5.6.6.
 
 ---
@@ -25,31 +25,21 @@ See [docs/attack-walkthrough.md](docs/attack-walkthrough.md) for step-by-step SS
 
 ### Add the dependency
 
-From a local checkout — replace `/path/to/clj-egress` with the path to your clone:
+`clj-egress` is published on Clojars as `io.github.sami-gor/clj-egress` `0.1.0`.
 
-```clojure
-;; Checkout-path example
-{:deps {io.github.sami-gor/clj-egress {:local/root "/path/to/clj-egress"}}}
-```
-
-Or build and install the release into your local `~/.m2` repository, then depend on it by coordinate:
-
-```bash
-clojure -T:build install
-```
+deps.edn:
 
 ```clojure
 {:deps {io.github.sami-gor/clj-egress {:mvn/version "0.1.0"}}}
 ```
 
-`0.1.0` is not published to Clojars.
-
-Alternatively, use a git dependency pinned to the `v0.1.0` tag and its full commit SHA:
+Leiningen/Boot:
 
 ```clojure
-;; Replace <full-sha-of-v0.1.0> with `git rev-parse v0.1.0` from the upstream repository.
-{:deps {io.github.sami-gor/clj-egress {:git/tag "v0.1.0" :git/sha "<full-sha-of-v0.1.0>"}}}
+[io.github.sami-gor/clj-egress "0.1.0"]
 ```
+
+To build from source instead, see [Building and packaging](#building-and-packaging).
 
 ### Use it
 
