@@ -5,7 +5,9 @@ seriously and ask that you report them privately rather than in public issues.
 
 ## Reporting a vulnerability
 
-Please use **GitHub Private Vulnerability Reporting**:
+Please report vulnerabilities privately through GitHub: open the repository's
+**Security** tab and click **“Report a vulnerability”** (GitHub Private
+Vulnerability Reporting):
 
 **https://github.com/Sami-Gor/clj-egress/security/advisories/new**
 
@@ -36,11 +38,11 @@ at risk.
 
 | Version | Supported |
 |---|---|
-| `0.1.x` (including `v0.1.0-alpha1` / `0.1.0-SNAPSHOT`) | Yes |
-| `main` branch | Yes |
-| Older snapshots/commits | No |
+| Latest `0.x` release line (currently `0.1.x`) | Yes |
+| Older `0.x` releases, snapshots, and commits | No |
 
-Only the latest `0.1.x` pre-release and current `main` receive security fixes.
+Only the latest `0.x` release line receives security fixes. Fixes are developed
+on `main` and released in the latest `0.x` version.
 
 ## Scope
 
@@ -61,7 +63,7 @@ Out of scope:
 
 ## Response process and timeframe
 
-- **Acknowledgment target: within 72 hours** of your private report.
+- **Acknowledgment target: within 7 days** of your private report.
 - We will triage the report, confirm impact and affected versions, and keep you
   updated on remediation progress.
 - Fixes are prepared privately and released with a security advisory and

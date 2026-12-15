@@ -17,7 +17,7 @@ At connection time, a custom Apache HttpClient 5 DnsResolver validates every add
 See [docs/attack-walkthrough.md](docs/attack-walkthrough.md) for step-by-step SSRF attack scenarios and the exact fail-closed results.
 
 **Project:** Public source at https://github.com/Sami-Gor/clj-egress; `0.1.0` is not published to Clojars.
-**Artifact:** `net.qrsl/clj-egress` · **Root namespace:** `qrsl.ssrf` · **Runtime:** Clojure 1.12.8, JDK 21+ (virtual threads), Apache HttpClient 5.6.6.
+**Artifact:** `io.github.sami-gor/clj-egress` · **Root namespace:** `qrsl.ssrf` · **Runtime:** Clojure 1.12.8, JDK 21+ (virtual threads), Apache HttpClient 5.6.6.
 
 ---
 
@@ -29,7 +29,7 @@ From a local checkout — replace `/path/to/clj-egress` with the path to your cl
 
 ```clojure
 ;; Checkout-path example
-{:deps {net.qrsl/clj-egress {:local/root "/path/to/clj-egress"}}}
+{:deps {io.github.sami-gor/clj-egress {:local/root "/path/to/clj-egress"}}}
 ```
 
 Or build and install the release into your local `~/.m2` repository, then depend on it by coordinate:
@@ -39,7 +39,7 @@ clojure -T:build install
 ```
 
 ```clojure
-{:deps {net.qrsl/clj-egress {:mvn/version "0.1.0"}}}
+{:deps {io.github.sami-gor/clj-egress {:mvn/version "0.1.0"}}}
 ```
 
 `0.1.0` is not published to Clojars.
@@ -48,7 +48,7 @@ Alternatively, use a git dependency pinned to the `v0.1.0` tag and its full comm
 
 ```clojure
 ;; Replace <full-sha-of-v0.1.0> with `git rev-parse v0.1.0` from the upstream repository.
-{:deps {net.qrsl/clj-egress {:git/tag "v0.1.0" :git/sha "<full-sha-of-v0.1.0>"}}}
+{:deps {io.github.sami-gor/clj-egress {:git/tag "v0.1.0" :git/sha "<full-sha-of-v0.1.0>"}}}
 ```
 
 ### Use it
@@ -97,16 +97,32 @@ Requires the Clojure CLI and JDK 21+.
 ```bash
 clojure -T:build clean    # delete target/
 clojure -T:build jar      # build target/clj-egress-0.1.0.jar (+ pom.xml)
-clojure -T:build install  # install net.qrsl/clj-egress 0.1.0 into ~/.m2
+clojure -T:build install  # install io.github.sami-gor/clj-egress 0.1.0 into ~/.m2
 ```
 
 `jar` writes the generated POM to
-`target/classes/META-INF/maven/net.qrsl/clj-egress/pom.xml` with MIT license
+`target/classes/META-INF/maven/io.github.sami-gor/clj-egress/pom.xml` with MIT license
 metadata and SCM URL `https://github.com/Sami-Gor/clj-egress`. Its only runtime
 dependencies are `org.clojure/clojure` and
 `org.apache.httpcomponents.client5/httpclient5`. The CI workflow at
 `.github/workflows/ci.yml` runs clj-kondo, the reflection check, the full test
 suite and this packaging check on JDK 21 (Temurin).
+
+---
+
+## Why not just...
+
+| Approach | DNS-rebinding / connect-time pinning | Redirect re-validation | IPv6 and alternate-notation handling |
+|---|---|---|---|
+| **clj-egress** | Resolves once per hop inside the connect-time `DnsResolver`, validates every returned address, and connects using that same resolution; the connected peer is re-checked afterward. | Manual redirect loop validates every target (scheme, host, IP policy, loop/hop limits) before connecting, and strips sensitive headers cross-origin. | Built-in IPv4/IPv6 parser blocks non-global ranges, transition mechanisms, zone IDs, and alternate IPv4 spellings; unparseable input fails closed. |
+| **Plain clj-http + blocklist** | A typical pre-request blocklist resolves in application code, then clj-http/Apache HttpClient resolves again to connect; a DNS answer can change in between. Closing that gap requires wiring a custom resolver yourself. | [clj-http follows redirects automatically](https://github.com/dakrone/clj-http/blob/3.x/README.org#redirects) (`{:redirect-strategy :none}` disables this); a blocklist checked only on the first URL does not re-check redirect targets. | Only what your blocklist implements; clj-http provides no built-in SSRF address policy. |
+| **java.net.http + manual checks** | JDK 21 `HttpClient` has [no per-client DNS resolver hook](https://docs.oracle.com/en/java/javase/21/docs/api/java.net.http/java/net/http/HttpClient.html); a check-then-send flow resolves separately from the connection unless you also install a JVM-wide [`InetAddressResolverProvider`](https://docs.oracle.com/en/java/javase/21/docs/api/java.net.spi/java/net/spi/InetAddressResolverProvider.html). | The default redirect policy is [`Redirect.NEVER`](https://docs.oracle.com/en/java/javase/21/docs/api/java.net.http/java/net/http/HttpClient.Redirect.html); if you follow redirects yourself, you must validate every `Location` and strip headers when crossing origins. | You implement URL canonicalisation, IP parsing, and the blocklist yourself; `URI`/JVM resolution is not a substitute for explicit IPv6 and alternate-notation checks. |
+| **Network egress proxy (e.g. [Smokescreen](https://github.com/stripe/smokescreen))** | The proxy [resolves each requested hostname and checks that it is publicly routable](https://github.com/stripe/smokescreen#readme) before connecting, for all traffic routed through it. | Policy is enforced on each proxied connection attempt; your application still decides which URLs it sends. | Depends on the proxy's IP filtering/ACL configuration; application-level URL parsing still needs to be safe. |
+
+A proxy or egress firewall is **complementary**, not a replacement: network
+controls cover all outbound traffic from every runtime, while `clj-egress`
+provides an in-process, defense-in-depth layer with bounded reads, redirect
+re-validation, and structured fail-closed errors. Use both where possible.
 
 ---
 

@@ -1,5 +1,5 @@
 (ns qrsl.ssrf.core
-  "Public API for net.qrsl/clj-egress.
+  "Public API for io.github.sami-gor/clj-egress.
 
   Usage:
 
