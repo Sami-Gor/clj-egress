@@ -1,4 +1,5 @@
-{:linters
+{:lint-as {qrsl.ssrf.core/with-client clojure.core/with-open}
+ :linters
  {:unused-binding {:level :warning}
   :unused-private-var {:level :warning}
   :unused-namespace {:level :warning}

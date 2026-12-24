@@ -5,11 +5,9 @@
 
     (require '[qrsl.ssrf.core :as ssrf])
 
-    (let [client (ssrf/make-client {:budget-ms 3000})]
-      (try
-        (ssrf/request client \"https://example.com/\" {:method :head})
-        (ssrf/resolve-redirects client \"https://example.com/\")
-        (finally (ssrf/close! client))))
+    (ssrf/with-client [client (ssrf/make-client {:budget-ms 3000})]
+      (ssrf/request client \"https://example.com/\" {:method :head})
+      (ssrf/resolve-redirects client \"https://example.com/\"))
 
   Every call returns a structured map and never throws for network, DNS,
   validation, option, closed-client or timeout failures. Instance-level
@@ -28,6 +26,20 @@
   "Close a client created by `make-client`. Idempotent; returns true."
   [client]
   (client/close! client))
+
+(defmacro with-client
+  "Bind one client as [name client-expr] and close it on exit, even if
+  the body throws. Returns the last body value. Clients are plain maps,
+  not AutoCloseable, so use this instead of with-open."
+  [bindings & body]
+  (when-not (and (vector? bindings) (= 2 (count bindings))
+                 (simple-symbol? (first bindings)))
+    (throw (IllegalArgumentException. "with-client requires [name client-expr]")))
+  (let [[sym init] bindings]
+    `(let [~sym ~init]
+       (try
+         ~@body
+         (finally (close! ~sym))))))
 
 (defn request
   "Perform a bounded, SSRF-safe HTTP request.
