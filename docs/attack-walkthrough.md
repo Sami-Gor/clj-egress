@@ -34,7 +34,8 @@ For a single hop, the request path is:
    refused, and ASCII-only input is required. Input is validated exactly as
    provided (no trimming); leading/trailing whitespace and Unicode whitespace
    fail with `:ssrf/invalid-url`. Hostnames must be RFC 1123 labels, so
-   underscores fail with `:ssrf/invalid-host`.
+   underscores fail with `:ssrf/invalid-host`. RFC 3986 dot-segments are
+   normalized before the URL is used (for example `/a/../b` becomes `/b`).
 2. **Pure literal gate** (`check-literal-host`): if the host is an IP literal,
    it is checked against the blocklist before any DNS lookup or HttpClient
    call.
@@ -46,7 +47,8 @@ For a single hop, the request path is:
    re-checked before the response is processed.
 5. **Manual redirect loop**: 301/302/303/307/308 responses are handled by
    `clj-egress` rather than by HttpClient; each `Location` is resolved and
-   validated as a new hop.
+   validated as a new hop. A fragment-only redirect returns the current
+   response without another request.
 6. **Bounded reads and deadlines**: response bodies are capped at
    `:max-response-bytes`; each hop has an absolute deadline of
    `min(:budget-ms remaining, :hop-timeout-ms)`; HTTP/1.1 parsing is bounded by
@@ -245,6 +247,7 @@ GET http://allowed.example/redir -> 302 Location: http://127.0.0.1/admin
 GET http://allowed.example/redir -> 302 Location: //127.0.0.1/admin
 GET http://allowed.example/redir -> 302 Location: javascript:alert(1)
 GET http://allowed.example/loop  -> 302 Location: /loop
+GET http://allowed.example/page  -> 302 Location: #section   ; returns current response, one hop
 ```
 
 **Walkthrough:**
@@ -254,7 +257,7 @@ GET http://allowed.example/loop  -> 302 Location: /loop
 2. Relative references are resolved against the current URL: `/path`,
    `../path`, `?query` (RFC 3986 query-only handling keeps the base path),
    `//evil.example/x`, and `//127.0.0.1/x` all resolve to an absolute URL and
-   are validated again.
+   are validated again. Dot-segments in paths are normalized per RFC 3986.
 3. Non-`http`/`https` schemes are refused with `:ssrf/unsupported-scheme`;
    malformed, empty or over-long `Location` values (over 2048 characters) fail
    with `:ssrf/bad-redirect`; URLs carrying embedded credentials fail with
@@ -263,7 +266,9 @@ GET http://allowed.example/loop  -> 302 Location: /loop
    literal gate with `:ssrf/blocked-ip` (hop 2) before any socket is opened
    for that hop.
 5. Revisiting a URL fails with `:ssrf/redirect-loop`; exceeding
-   `:max-redirects` fails with `:ssrf/too-many-redirects`.
+   `:max-redirects` fails with `:ssrf/too-many-redirects`. A redirect whose
+   resolved URL equals the current URL apart from the fragment (such as
+   `Location: #section`) stops and returns the current response with one hop.
 
 A blocked hop is recorded in `:hops` with `:status nil` and `:blocked true` (or
 `:peer-blocked` on a failed attempt):
@@ -281,9 +286,10 @@ A blocked hop is recorded in `:hops` with `:status nil` and `:blocked true` (or
 ```
 
 *Tests:* `redirect-safety-test`, `query-only-location-redirect-test`,
-`multi-hop-redirect-test`, `max-redirects-test`,
-`redirect-method-transitions-test` (`ssrf_test.clj`);
-`relative-location-forms-test`, `bad-redirect-test` (`url_test.clj`).
+`fragment-only-location-redirect-test`, `multi-hop-redirect-test`,
+`max-redirects-test`, `redirect-method-transitions-test` (`ssrf_test.clj`);
+`relative-location-forms-test`, `bad-redirect-test`,
+`dot-segment-normalization-test` (`url_test.clj`).
 
 ---
 
@@ -422,9 +428,10 @@ the scenarios above across:
 
 - `test/qrsl/ssrf/ip_test.clj` — IPv4/IPv6 ranges, alternate notations,
   transition mechanisms, u32 bounds.
-- `test/qrsl/ssrf/url_test.clj` — URL parsing, relative `Location` forms,
+- `test/qrsl/ssrf/url_test.clj` — URL parsing, dot-segment normalization,
+  whitespace/zone-ID/underscore rejection, relative `Location` forms,
   bad redirects, origin comparison, locale handling.
 - `test/qrsl/ssrf/rebinding_test.clj` — direct/rebinding/two-hop blocks,
   zero-HTTP-request counter checks, peer verification.
-- `test/qrsl/ssrf/ssrf_test.clj` — redirects, methods, headers, deadlines,
-  body caps, concurrency, TLS/SNI, totality.
+- `test/qrsl/ssrf/ssrf_test.clj` — redirects (including fragment-only),
+  methods, headers, deadlines, body caps, concurrency, TLS/SNI, totality.

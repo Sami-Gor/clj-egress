@@ -142,6 +142,20 @@
           (is (false? (:ok? r)) (pr-str loc))
           (is (= :ssrf/unsupported-scheme (get-in r [:error :code])) (pr-str [loc r])))))))
 
+(deftest dot-segment-normalization-test
+  (let [u (parsed "http://example.com/a/../b")]
+    (is (= "/b" (:path u)))
+    (is (= "http://example.com/b" (:href u)))
+    (is (= ["http" "example.com" 80] (:origin u))))
+  (let [u (parsed "http://example.com/./a")]
+    (is (= "/a" (:path u)))
+    (is (= "http://example.com/a" (:href u)))
+    (is (= ["http" "example.com" 80] (:origin u))))
+  (let [u (parsed "http://example.com/a/b/..")]
+    (is (= "/a/" (:path u)))
+    (is (= "http://example.com/a/" (:href u)))
+    (is (= ["http" "example.com" 80] (:origin u)))))
+
 (deftest underscore-hostname-test
   (let [r (url/parse-url "http://foo_bar.example/")]
     (is (false? (:ok? r)))

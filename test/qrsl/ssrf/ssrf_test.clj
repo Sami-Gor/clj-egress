@@ -37,6 +37,7 @@
         (= p "/query-only") (if (= "changed=1" (.getRawQuery (.getRequestURI ex)))
                               (ts/send-response ex 200 "query-ok")
                               (ts/send-redirect ex 302 "?changed=1"))
+        (= p "/fragment-only") (ts/send-redirect ex 302 "#section")
         (= p "/head-405") (if (= method "HEAD")
                             (ts/send-response ex 405 "")
                             (ts/send-response ex 200 "get-fallback"))
@@ -422,6 +423,16 @@
         (is (= "query-ok" (:body r)))
         (is (= (str (url "a.test" "/query-only") "?changed=1") (:final-url r)))
         (is (= 2 (count (:hops r))))))))
+
+(deftest fragment-only-location-redirect-test
+  (with-client (base-opts)
+    (fn [c]
+      (let [r (ssrf/request c (url "a.test" "/fragment-only"))]
+        (is (true? (:ok? r)) (pr-str r))
+        (is (= 302 (:status r)))
+        (is (= 1 (count (:hops r))))
+        (is (= (url "a.test" "/fragment-only") (:final-url r)))
+        (is (= "#section" (get-in r [:headers "location"])))))))
 
 (deftest slowloris-header-drip-test
   (let [ss (java.net.ServerSocket. 0 1 (java.net.InetAddress/getLoopbackAddress))

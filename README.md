@@ -274,8 +274,10 @@ attributed to a specific hop or URL also include `:url` and `:host`;
 src/qrsl/ssrf/
   ip.clj      Pure IPv4/IPv6 parsing (alternate IPv4 notations, zone IDs,
               embedded IPv4 extraction) and blocklist. No java.net, no IO.
-  url.clj     Strict ASCII http/https URL parser, canonical host/origin
-              comparison, redirect Location resolution, sensitive-header strip.
+  url.clj     Strict ASCII http/https URL parser (no trimming; rejects IPv6
+              zone IDs and underscore hosts; normalizes RFC 3986 dot-segments),
+              canonical host/origin comparison, redirect Location resolution,
+              sensitive-header strip.
   client.clj  HttpClient 5 wiring:
                 PoolingHttpClientConnectionManagerBuilder.setDnsResolver
                 HttpClientBuilder.setConnectionManager
@@ -284,7 +286,7 @@ src/qrsl/ssrf/
                 custom DnsResolver (validate all answers, fail closed)
                 post-connect check via HttpClientContext.getEndpointDetails()
                 manual redirect loop (scheme, hop cap, budget, loop detection,
-                cross-origin header stripping, bounded body reads)
+                fragment-only stop, cross-origin header stripping, bounded body reads)
   core.clj    Public API: make-client, with-client, request, resolve-redirects, close!
 ```
 
@@ -442,6 +444,10 @@ $ clojure -M -e '(require (quote [qrsl.ssrf.core :as ssrf])) ... (ssrf/request c
 - **Hostnames follow RFC 1123 labels.** Underscores in hostnames are rejected
   (`:ssrf/invalid-host`), matching `java.net.URI.getHost()`; hyphenated labels
   remain valid.
+- **Paths are dot-segment normalized per RFC 3986.** `.` and `..` segments are
+  removed before requests and origin comparison (for example `/a/../b` becomes
+  `/b`); fragment-only redirects return the current 3xx response without
+  another request.
 - **Methods:** GET and HEAD are the intended methods; no request-body
   upload API. Redirect handling switches non-GET/HEAD methods to GET on 303
   and on 301/302 as browsers do.
