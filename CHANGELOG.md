@@ -3,6 +3,12 @@
 All notable changes to `io.github.sami-gor/clj-egress` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.2.0] — Unreleased
+
+### Removed
+
+- Removed the unused `:max-location-length` client option; it was validated and stored but never reached `resolve-location`, so the library advertises no configurable limit (the internal 2048-character redirect `Location` limit remains enforced). Audit ref F-21.
+
 ## [0.1.0] — 2026-12-15
 
 Published to Clojars as `io.github.sami-gor/clj-egress` `0.1.0` on 2026-12-15.
