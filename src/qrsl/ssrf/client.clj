@@ -54,7 +54,6 @@
    :budget-ms 5000
    :hop-timeout-ms 2000
    :max-response-bytes 65536
-   :max-location-length url/max-location-length
    :max-connections 16
    :user-agent "qrsl-ssrf/0.1"
    :allow-loopback? false
@@ -323,7 +322,6 @@
     :budget-ms                 5000   total wall-clock budget per call
     :hop-timeout-ms            2000   absolute per-hop wall-clock deadline
     :max-response-bytes        65536  body cap; larger bodies are truncated
-    :max-location-length       2048
     :max-connections           16
     :user-agent                \"qrsl-ssrf/0.1\"
     :allow-loopback?           false  test-only: exempts 127.0.0.1 and ::1
@@ -343,7 +341,6 @@
          hop-timeout (require-ok (check-positive-long :hop-timeout-ms (:hop-timeout-ms merged)))
          max-redirects (require-ok (check-nonneg-long :max-redirects (:max-redirects merged)))
          max-response-bytes (require-ok (check-nonneg-long :max-response-bytes (:max-response-bytes merged)))
-         max-location-length (require-ok (check-positive-long :max-location-length (:max-location-length merged)))
          max-connections (require-ok (check-int-range :max-connections (:max-connections merged)
                                                       1 Integer/MAX_VALUE))
          user-agent (require-ok (check-string :user-agent (:user-agent merged)))
@@ -375,7 +372,6 @@
                      :hop-timeout-ms hop-timeout
                      :max-redirects max-redirects
                      :max-response-bytes max-response-bytes
-                     :max-location-length max-location-length
                      :max-connections max-connections
                      :user-agent user-agent
                      :follow-redirects? follow-redirects?

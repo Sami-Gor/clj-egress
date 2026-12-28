@@ -129,6 +129,13 @@
           (is (false? (:ok? r)) (pr-str loc))
           (is (= :ssrf/unsupported-scheme (get-in r [:error :code])) (pr-str [loc r])))))))
 
+(deftest redirect-location-too-long-test
+  (let [base (parsed "http://example.com/a/b")
+        r (url/resolve-location base (apply str (repeat 2049 "a")))]
+    (is (false? (:ok? r)))
+    (is (= :ssrf/bad-redirect (get-in r [:error :code])))
+    (is (= "redirect location too long" (get-in r [:error :message])))))
+
 (deftest default-port-origin-comparison-test
   (let [u (fn [s] (parsed s))]
     (testing "explicit default ports are equivalent to implicit ones"
