@@ -31,7 +31,11 @@ For a single hop, the request path is:
 
 1. **Parse and validate the URL** (`qrsl.ssrf.url/parse-url`): scheme must be
    `http` or `https`, host/port must be valid, embedded credentials are
-   refused, and ASCII-only input is required.
+   refused, and ASCII-only input is required. Input is validated exactly as
+   provided (no trimming); leading/trailing whitespace and Unicode whitespace
+   fail with `:ssrf/invalid-url`. Hostnames must be RFC 1123 labels, so
+   underscores fail with `:ssrf/invalid-host`. RFC 3986 dot-segments are
+   normalized before the URL is used (for example `/a/../b` becomes `/b`).
 2. **Pure literal gate** (`check-literal-host`): if the host is an IP literal,
    it is checked against the blocklist before any DNS lookup or HttpClient
    call.
@@ -43,7 +47,8 @@ For a single hop, the request path is:
    re-checked before the response is processed.
 5. **Manual redirect loop**: 301/302/303/307/308 responses are handled by
    `clj-egress` rather than by HttpClient; each `Location` is resolved and
-   validated as a new hop.
+   validated as a new hop. A fragment-only redirect returns the current
+   response without another request.
 6. **Bounded reads and deadlines**: response bodies are capped at
    `:max-response-bytes`; each hop has an absolute deadline of
    `min(:budget-ms remaining, :hop-timeout-ms)`; HTTP/1.1 parsing is bounded by
@@ -195,13 +200,15 @@ http://[2001::1]/                              ; Teredo
 http://[64:ff9b::127.0.0.1]/                   ; NAT64 well-known
 http://[64:ff9b:1:7f00:0:100:808:808]/         ; NAT64 local-use (/48, 127.0.0.1)
 http://[64:ff9b:1:a9fe:a9:fe00:808:808]/       ; NAT64 local-use (/48, 169.254.169.254)
-http://[fe80::1%25eth0]/                       ; link-local with zone ID
+http://[fe80::1%25eth0]/                       ; zone ID rejected by URL parser
 ```
 
 **Walkthrough:**
 
-1. IPv6 literals are parsed into 8 groups; bracketed hosts are canonicalized
-   and zone IDs (`%25eth0`) are stripped before classification.
+1. IPv6 literals are parsed into 8 groups; bracketed hosts are canonicalized.
+   Any `%` zone identifier in a bracketed IPv6 literal is rejected with
+   `:ssrf/invalid-host` ("IPv6 zone IDs are not supported") before
+   classification.
 2. The IPv6 policy blocks `::/96` (covers `::` and `::1`), `fc00::/7` (ULA),
    `fe80::/10` (link-local), `fec0::/10` (deprecated site-local), `ff00::/8`
    (multicast), `100::/64`, `100:0:0:1::/64`, `2001::/23`, `3fff::/20`,
@@ -223,7 +230,8 @@ http://[fe80::1%25eth0]/                       ; link-local with zone ID
      `64:ff9b:1:808:8:800:808:808` maps to `8.8.8.8` and is allowed.
 
 *Tests:* `ipv6-blocklist-test` (`ip_test.clj`),
-`blocked-direct-request-test` (`rebinding_test.clj`).
+`blocked-direct-request-test` (`rebinding_test.clj`),
+`ipv6-zone-id-rejection-test` (`url_test.clj`).
 
 ---
 
@@ -239,6 +247,7 @@ GET http://allowed.example/redir -> 302 Location: http://127.0.0.1/admin
 GET http://allowed.example/redir -> 302 Location: //127.0.0.1/admin
 GET http://allowed.example/redir -> 302 Location: javascript:alert(1)
 GET http://allowed.example/loop  -> 302 Location: /loop
+GET http://allowed.example/page  -> 302 Location: #section   ; returns current response, one hop
 ```
 
 **Walkthrough:**
@@ -248,7 +257,7 @@ GET http://allowed.example/loop  -> 302 Location: /loop
 2. Relative references are resolved against the current URL: `/path`,
    `../path`, `?query` (RFC 3986 query-only handling keeps the base path),
    `//evil.example/x`, and `//127.0.0.1/x` all resolve to an absolute URL and
-   are validated again.
+   are validated again. Dot-segments in paths are normalized per RFC 3986.
 3. Non-`http`/`https` schemes are refused with `:ssrf/unsupported-scheme`;
    malformed, empty or over-long `Location` values (over 2048 characters) fail
    with `:ssrf/bad-redirect`; URLs carrying embedded credentials fail with
@@ -257,7 +266,9 @@ GET http://allowed.example/loop  -> 302 Location: /loop
    literal gate with `:ssrf/blocked-ip` (hop 2) before any socket is opened
    for that hop.
 5. Revisiting a URL fails with `:ssrf/redirect-loop`; exceeding
-   `:max-redirects` fails with `:ssrf/too-many-redirects`.
+   `:max-redirects` fails with `:ssrf/too-many-redirects`. A redirect whose
+   resolved URL equals the current URL apart from the fragment (such as
+   `Location: #section`) stops and returns the current response with one hop.
 
 A blocked hop is recorded in `:hops` with `:status nil` and `:blocked true` (or
 `:peer-blocked` on a failed attempt):
@@ -275,9 +286,10 @@ A blocked hop is recorded in `:hops` with `:status nil` and `:blocked true` (or
 ```
 
 *Tests:* `redirect-safety-test`, `query-only-location-redirect-test`,
-`multi-hop-redirect-test`, `max-redirects-test`,
-`redirect-method-transitions-test` (`ssrf_test.clj`);
-`relative-location-forms-test`, `bad-redirect-test` (`url_test.clj`).
+`fragment-only-location-redirect-test`, `multi-hop-redirect-test`,
+`max-redirects-test`, `redirect-method-transitions-test` (`ssrf_test.clj`);
+`relative-location-forms-test`, `bad-redirect-test`,
+`dot-segment-normalization-test` (`url_test.clj`).
 
 ---
 
@@ -416,9 +428,10 @@ the scenarios above across:
 
 - `test/qrsl/ssrf/ip_test.clj` — IPv4/IPv6 ranges, alternate notations,
   transition mechanisms, u32 bounds.
-- `test/qrsl/ssrf/url_test.clj` — URL parsing, relative `Location` forms,
+- `test/qrsl/ssrf/url_test.clj` — URL parsing, dot-segment normalization,
+  whitespace/zone-ID/underscore rejection, relative `Location` forms,
   bad redirects, origin comparison, locale handling.
 - `test/qrsl/ssrf/rebinding_test.clj` — direct/rebinding/two-hop blocks,
   zero-HTTP-request counter checks, peer verification.
-- `test/qrsl/ssrf/ssrf_test.clj` — redirects, methods, headers, deadlines,
-  body caps, concurrency, TLS/SNI, totality.
+- `test/qrsl/ssrf/ssrf_test.clj` — redirects (including fragment-only),
+  methods, headers, deadlines, body caps, concurrency, TLS/SNI, totality.

@@ -15,7 +15,7 @@
 (def default-ports {"http" 80 "https" 443})
 
 (def ^:private scheme-re #"^([A-Za-z][A-Za-z0-9+.\-]*):(.*)$")
-(def ^:private label-re #"^[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?$")
+(def ^:private label-re #"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
 (def ^:private numeric-host-re #"^[0-9.xX]+$")
 (def ^:private forbidden-chars-re #"[<>\"{}|^`\\]")
 
@@ -68,24 +68,27 @@
       (if-not close
         {:error {:code :ssrf/invalid-host :message "unterminated IPv6 literal"}}
         (let [host-raw (subs authority 1 close)
-              after (subs authority (inc close))
-              groups (ip/parse-ipv6 host-raw)]
-          (cond
-            (nil? groups)
-            {:error {:code :ssrf/invalid-host :message "invalid IPv6 literal"}}
+              after (subs authority (inc close))]
+          (if (str/includes? host-raw "%")
+            {:error {:code :ssrf/invalid-host
+                     :message "IPv6 zone IDs are not supported"}}
+            (let [groups (ip/parse-ipv6 host-raw)]
+              (cond
+                (nil? groups)
+                {:error {:code :ssrf/invalid-host :message "invalid IPv6 literal"}}
 
-            (and (seq after) (not (str/starts-with? after ":")))
-            {:error {:code :ssrf/invalid-host :message "invalid authority after IPv6 literal"}}
+                (and (seq after) (not (str/starts-with? after ":")))
+                {:error {:code :ssrf/invalid-host :message "invalid authority after IPv6 literal"}}
 
-            :else
-            (let [port-str (when (str/starts-with? after ":") (subs after 1))
-                  port (parse-port port-str scheme)]
-              (if (nil? port)
-                {:error {:code :ssrf/invalid-port :message "invalid port"}}
-                {:host (ip/format-ipv6 groups)
-                 :port port
-                 :ipv6? true
-                 :ip {:version 6 :groups groups}}))))))
+                :else
+                (let [port-str (when (str/starts-with? after ":") (subs after 1))
+                      port (parse-port port-str scheme)]
+                  (if (nil? port)
+                    {:error {:code :ssrf/invalid-port :message "invalid port"}}
+                    {:host (ip/format-ipv6 groups)
+                     :port port
+                     :ipv6? true
+                     :ip {:version 6 :groups groups}}))))))))
 
     ;; Reject unbracketed IPv6 and any authority with more than one colon.
     (> (count (filter #(= % \:) authority)) 1)
@@ -121,6 +124,35 @@
               {:host h :port port :ipv6? false :ip nil}
               {:error {:code :ssrf/invalid-host :message "invalid hostname"}})))))))
 
+(defn- remove-last-segment
+  "Remove the last segment and its preceding slash (if any) from `out`."
+  [out]
+  (if-let [i (str/last-index-of out "/")]
+    (subs out 0 i)
+    ""))
+
+(defn- remove-dot-segments
+  "Remove `.` and `..` path segments per RFC 3986 section 5.2.4."
+  [path]
+  (loop [in path
+         out ""]
+    (cond
+      (str/starts-with? in "../") (recur (subs in 3) out)
+      (str/starts-with? in "./") (recur (subs in 2) out)
+      (str/starts-with? in "/./") (recur (subs in 2) out)
+      (= in "/.") (recur "/" out)
+      (str/starts-with? in "/../") (recur (subs in 3) (remove-last-segment out))
+      (= in "/..") (recur "/" (remove-last-segment out))
+      (= in ".") out
+      (= in "..") out
+      (empty? in) out
+      :else
+      (let [start (if (str/starts-with? in "/") 1 0)
+            next-slash (str/index-of in "/" start)
+            end (if next-slash next-slash (count in))
+            segment (subs in 0 end)]
+        (recur (subs in end) (str out segment))))))
+
 (defn parse-url
   "Parse and validate an absolute http/https URL.
 
@@ -143,7 +175,7 @@
   [raw]
   (if-not (string? raw)
     (fail :ssrf/invalid-url "URL must be a string")
-    (let [s (str/trim raw)]
+    (let [s raw]
       (cond
         (or (empty? s) (> (count s) max-url-length))
         (fail :ssrf/invalid-url "URL is empty or too long")
@@ -186,7 +218,7 @@
                                            (if i
                                              [(subs before-frag 0 i) (subs before-frag (inc i))]
                                              [before-frag nil]))
-                            path (if (empty? path) "/" path)
+                            path (remove-dot-segments (if (empty? path) "/" path))
                             host-part (if ipv6? (str "[" host "]") host)
                             default-port? (= port (get default-ports scheme))
                             href (str scheme "://" host-part
@@ -236,7 +268,7 @@
     (fail :ssrf/bad-redirect "redirect location is not a string")
 
     :else
-    (let [loc (str/trim location)]
+    (let [loc location]
       (cond
         (empty? loc)
         (fail :ssrf/bad-redirect "empty redirect location")

@@ -966,28 +966,31 @@
                                        :final-url href}
                                       (let [next-url (:url res)
                                             next-href (:href next-url)]
-                                        (cond
-                                          (contains? visited next-href)
-                                          (error-result :ssrf/redirect-loop
-                                                        (str "redirect loop at " next-href)
-                                                        hops' href {})
+                                        (if (and (= href next-href)
+                                                 (not= (:fragment cur) (:fragment next-url)))
+                                          (merge result-base result-body)
+                                          (cond
+                                            (contains? visited next-href)
+                                            (error-result :ssrf/redirect-loop
+                                                          (str "redirect loop at " next-href)
+                                                          hops' href {})
 
-                                          (>= redirects max-redirects)
-                                          (error-result :ssrf/too-many-redirects
-                                                        (str "maximum redirects exceeded (" max-redirects ")")
-                                                        hops' href {:redirects redirects
-                                                                    :hop (count hops')})
+                                            (>= redirects max-redirects)
+                                            (error-result :ssrf/too-many-redirects
+                                                          (str "maximum redirects exceeded (" max-redirects ")")
+                                                          hops' href {:redirects redirects
+                                                                      :hop (count hops')})
 
-                                          :else
-                                          (let [cross? (not (url/same-origin? cur next-url))
-                                                headers' (if cross? (url/strip-sensitive-headers headers) headers)
-                                                method' (next-method status (:method resp))]
-                                            (recur next-url
-                                                   hops'
-                                                   (inc redirects)
-                                                   headers'
-                                                   method'
-                                                   (conj visited href))))))))))))))))))))))))
+                                            :else
+                                            (let [cross? (not (url/same-origin? cur next-url))
+                                                  headers' (if cross? (url/strip-sensitive-headers headers) headers)
+                                                  method' (next-method status (:method resp))]
+                                              (recur next-url
+                                                     hops'
+                                                     (inc redirects)
+                                                     headers'
+                                                     method'
+                                                     (conj visited href)))))))))))))))))))))))))
 
 (defn- run-request
   "Boundary-guarded request engine. Never throws for network, DNS,

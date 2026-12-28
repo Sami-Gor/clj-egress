@@ -136,7 +136,7 @@ credentials. It is designed to close these gaps:
 | IPv4-mapped IPv6 (`::ffff:127.0.0.1`) | Embedded IPv4 extracted and re-checked |
 | 6to4 (`2002::/16`), Teredo (`2001::/32`) | Blocked by default (6to4 may be opted into with `:allow-public-transition?`) |
 | NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`) | Embedded IPv4 extracted and re-checked |
-| IPv6 zone IDs (`fe80::1%25eth0`) | Zone stripped before classification; link-local is blocked |
+| IPv6 zone IDs (`fe80::1%25eth0`) | Rejected by the URL parser with `:ssrf/invalid-host` ("IPv6 zone IDs are not supported") |
 | DNS rebinding | Host resolved **once per hop** and **every** address validated inside a custom `DnsResolver` at connect time; the connection uses that same resolution (no gap between check and connect) |
 | Resolver bypass (`HttpHost.getAddress()` / IP literals) | Post-connect peer IP read from `HttpClientContext → EndpointDetails → getRemoteAddress` and re-checked against the blocklist |
 | Redirect to internal target / non-HTTP scheme / loop | Redirects are never handled by HttpClient; manual hop-by-hop loop validates scheme, host and target before connecting |
@@ -274,8 +274,10 @@ attributed to a specific hop or URL also include `:url` and `:host`;
 src/qrsl/ssrf/
   ip.clj      Pure IPv4/IPv6 parsing (alternate IPv4 notations, zone IDs,
               embedded IPv4 extraction) and blocklist. No java.net, no IO.
-  url.clj     Strict ASCII http/https URL parser, canonical host/origin
-              comparison, redirect Location resolution, sensitive-header strip.
+  url.clj     Strict ASCII http/https URL parser (no trimming; rejects IPv6
+              zone IDs and underscore hosts; normalizes RFC 3986 dot-segments),
+              canonical host/origin comparison, redirect Location resolution,
+              sensitive-header strip.
   client.clj  HttpClient 5 wiring:
                 PoolingHttpClientConnectionManagerBuilder.setDnsResolver
                 HttpClientBuilder.setConnectionManager
@@ -284,7 +286,7 @@ src/qrsl/ssrf/
                 custom DnsResolver (validate all answers, fail closed)
                 post-connect check via HttpClientContext.getEndpointDetails()
                 manual redirect loop (scheme, hop cap, budget, loop detection,
-                cross-origin header stripping, bounded body reads)
+                fragment-only stop, cross-origin header stripping, bounded body reads)
   core.clj    Public API: make-client, with-client, request, resolve-redirects, close!
 ```
 
@@ -436,6 +438,16 @@ $ clojure -M -e '(require (quote [qrsl.ssrf.core :as ssrf])) ... (ssrf/request c
   and non-ASCII paths are rejected (`:ssrf/invalid-url` / `:ssrf/invalid-host`)
   rather than delegated to `java.net.URI`/`URL`, whose host handling differs
   from browsers. This is a fail-closed choice, not an oversight.
+- **Whitespace is not trimmed.** URL and redirect `Location` inputs are
+  validated exactly as provided; leading/trailing spaces and Unicode
+  whitespace are rejected (`:ssrf/invalid-url` / `:ssrf/bad-redirect`).
+- **Hostnames follow RFC 1123 labels.** Underscores in hostnames are rejected
+  (`:ssrf/invalid-host`), matching `java.net.URI.getHost()`; hyphenated labels
+  remain valid.
+- **Paths are dot-segment normalized per RFC 3986.** `.` and `..` segments are
+  removed before requests and origin comparison (for example `/a/../b` becomes
+  `/b`); fragment-only redirects return the current 3xx response without
+  another request.
 - **Methods:** GET and HEAD are the intended methods; no request-body
   upload API. Redirect handling switches non-GET/HEAD methods to GET on 303
   and on 301/302 as browsers do.
