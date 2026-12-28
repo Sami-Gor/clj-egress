@@ -436,6 +436,9 @@ $ clojure -M -e '(require (quote [qrsl.ssrf.core :as ssrf])) ... (ssrf/request c
   and non-ASCII paths are rejected (`:ssrf/invalid-url` / `:ssrf/invalid-host`)
   rather than delegated to `java.net.URI`/`URL`, whose host handling differs
   from browsers. This is a fail-closed choice, not an oversight.
+- **Whitespace is not trimmed.** URL and redirect `Location` inputs are
+  validated exactly as provided; leading/trailing spaces and Unicode
+  whitespace are rejected (`:ssrf/invalid-url` / `:ssrf/bad-redirect`).
 - **Methods:** GET and HEAD are the intended methods; no request-body
   upload API. Redirect handling switches non-GET/HEAD methods to GET on 303
   and on 301/302 as browsers do.

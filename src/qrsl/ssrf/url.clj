@@ -146,7 +146,7 @@
   [raw]
   (if-not (string? raw)
     (fail :ssrf/invalid-url "URL must be a string")
-    (let [s (str/trim raw)]
+    (let [s raw]
       (cond
         (or (empty? s) (> (count s) max-url-length))
         (fail :ssrf/invalid-url "URL is empty or too long")
@@ -239,7 +239,7 @@
     (fail :ssrf/bad-redirect "redirect location is not a string")
 
     :else
-    (let [loc (str/trim location)]
+    (let [loc location]
       (cond
         (empty? loc)
         (fail :ssrf/bad-redirect "empty redirect location")

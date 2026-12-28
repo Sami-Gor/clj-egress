@@ -12,6 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Security
 
 - Reject IPv6 zone IDs in bracketed literals with `:ssrf/invalid-host` ("IPv6 zone IDs are not supported") instead of stripping them before classification. Audit ref F-32.
+- Validate URL and redirect `Location` input without trimming first, so leading/trailing spaces, Unicode whitespace, and over-length inputs fail closed as `:ssrf/invalid-url` / `:ssrf/bad-redirect`. Audit ref F-33.
 
 ## [0.1.0] — 2026-12-15
 

@@ -31,7 +31,9 @@ For a single hop, the request path is:
 
 1. **Parse and validate the URL** (`qrsl.ssrf.url/parse-url`): scheme must be
    `http` or `https`, host/port must be valid, embedded credentials are
-   refused, and ASCII-only input is required.
+   refused, and ASCII-only input is required. Input is validated exactly as
+   provided (no trimming); leading/trailing whitespace and Unicode whitespace
+   fail with `:ssrf/invalid-url`.
 2. **Pure literal gate** (`check-literal-host`): if the host is an IP literal,
    it is checked against the blocklist before any DNS lookup or HttpClient
    call.

@@ -142,6 +142,23 @@
           (is (false? (:ok? r)) (pr-str loc))
           (is (= :ssrf/unsupported-scheme (get-in r [:error :code])) (pr-str [loc r])))))))
 
+(deftest whitespace-validation-order-test
+  (testing "parse-url validates raw input without trimming"
+    (doseq [input [(str \u00A0 "http://example.com/")
+                   "http://example.com/ "
+                   (str " " (apply str (repeat 8199 "a")))]]
+      (let [r (url/parse-url input)]
+        (is (false? (:ok? r)) (pr-str input))
+        (is (= :ssrf/invalid-url (get-in r [:error :code])) (pr-str [input r])))))
+  (testing "resolve-location validates raw Location without trimming"
+    (let [base (parsed "http://example.com/a/b")]
+      (doseq [loc [" http://example.com/x"
+                   "http://example.com/x "
+                   (str \u00A0 "/a")]]
+        (let [r (url/resolve-location base loc)]
+          (is (false? (:ok? r)) (pr-str loc))
+          (is (= :ssrf/bad-redirect (get-in r [:error :code])) (pr-str [loc r])))))))
+
 (deftest redirect-location-too-long-test
   (let [base (parsed "http://example.com/a/b")
         r (url/resolve-location base (apply str (repeat 2049 "a")))]
