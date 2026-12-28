@@ -136,7 +136,7 @@ credentials. It is designed to close these gaps:
 | IPv4-mapped IPv6 (`::ffff:127.0.0.1`) | Embedded IPv4 extracted and re-checked |
 | 6to4 (`2002::/16`), Teredo (`2001::/32`) | Blocked by default (6to4 may be opted into with `:allow-public-transition?`) |
 | NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`) | Embedded IPv4 extracted and re-checked |
-| IPv6 zone IDs (`fe80::1%25eth0`) | Zone stripped before classification; link-local is blocked |
+| IPv6 zone IDs (`fe80::1%25eth0`) | Rejected by the URL parser with `:ssrf/invalid-host` ("IPv6 zone IDs are not supported") |
 | DNS rebinding | Host resolved **once per hop** and **every** address validated inside a custom `DnsResolver` at connect time; the connection uses that same resolution (no gap between check and connect) |
 | Resolver bypass (`HttpHost.getAddress()` / IP literals) | Post-connect peer IP read from `HttpClientContext → EndpointDetails → getRemoteAddress` and re-checked against the blocklist |
 | Redirect to internal target / non-HTTP scheme / loop | Redirects are never handled by HttpClient; manual hop-by-hop loop validates scheme, host and target before connecting |

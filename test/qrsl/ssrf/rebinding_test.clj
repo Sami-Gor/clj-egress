@@ -96,9 +96,15 @@
     (testing "other loopback / link-local spellings are blocked"
       (doseq [u [(str "http://[::1]:" port "/")
                  (str "http://[0:0:0:0:0:0:0:1]:" port "/")
-                 (str "http://[fe80::1%25eth0]:" port "/")
                  (str "http://[::]:" port "/")]]
         (assert-blocked {} u)))
+
+    (testing "IPv6 zone IDs are rejected as invalid host before classification"
+      (let [r (with-client {} (fn [c] (ssrf/request c (str "http://[fe80::1%25eth0]:" port "/"))))]
+        (is (false? (:ok? r)))
+        (is (= :ssrf/invalid-host (get-in r [:error :code])))
+        (is (= "IPv6 zone IDs are not supported" (get-in r [:error :message])))
+        (is (= before (.get counter)) "zone-ID URL must never be contacted")))
 
     (testing "alternate IPv4 notations are normalized and blocked"
       (doseq [u [(str "http://2130706433:" port "/")

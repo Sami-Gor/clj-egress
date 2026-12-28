@@ -195,13 +195,15 @@ http://[2001::1]/                              ; Teredo
 http://[64:ff9b::127.0.0.1]/                   ; NAT64 well-known
 http://[64:ff9b:1:7f00:0:100:808:808]/         ; NAT64 local-use (/48, 127.0.0.1)
 http://[64:ff9b:1:a9fe:a9:fe00:808:808]/       ; NAT64 local-use (/48, 169.254.169.254)
-http://[fe80::1%25eth0]/                       ; link-local with zone ID
+http://[fe80::1%25eth0]/                       ; zone ID rejected by URL parser
 ```
 
 **Walkthrough:**
 
-1. IPv6 literals are parsed into 8 groups; bracketed hosts are canonicalized
-   and zone IDs (`%25eth0`) are stripped before classification.
+1. IPv6 literals are parsed into 8 groups; bracketed hosts are canonicalized.
+   Any `%` zone identifier in a bracketed IPv6 literal is rejected with
+   `:ssrf/invalid-host` ("IPv6 zone IDs are not supported") before
+   classification.
 2. The IPv6 policy blocks `::/96` (covers `::` and `::1`), `fc00::/7` (ULA),
    `fe80::/10` (link-local), `fec0::/10` (deprecated site-local), `ff00::/8`
    (multicast), `100::/64`, `100:0:0:1::/64`, `2001::/23`, `3fff::/20`,
@@ -223,7 +225,8 @@ http://[fe80::1%25eth0]/                       ; link-local with zone ID
      `64:ff9b:1:808:8:800:808:808` maps to `8.8.8.8` and is allowed.
 
 *Tests:* `ipv6-blocklist-test` (`ip_test.clj`),
-`blocked-direct-request-test` (`rebinding_test.clj`).
+`blocked-direct-request-test` (`rebinding_test.clj`),
+`ipv6-zone-id-rejection-test` (`url_test.clj`).
 
 ---
 

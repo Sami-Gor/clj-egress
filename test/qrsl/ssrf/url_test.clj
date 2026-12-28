@@ -88,6 +88,19 @@
         (is (false? (:ok? r)) (pr-str input))
         (is (= code (get-in r [:error :code])) (pr-str [input r]))))))
 
+(deftest ipv6-zone-id-rejection-test
+  (doseq [input ["http://[fe80::1%eth0]/"
+                 "http://[fe80::1%]/"
+                 "http://[fe80::1%25eth0]/"]]
+    (let [r (url/parse-url input)]
+      (is (false? (:ok? r)) input)
+      (is (= :ssrf/invalid-host (get-in r [:error :code])) (pr-str [input r]))
+      (is (= "IPv6 zone IDs are not supported" (get-in r [:error :message]))
+          (pr-str [input r]))))
+  (let [r (url/parse-url "http://[::1]/")]
+    (is (true? (:ok? r)) (pr-str r))
+    (is (true? (get-in r [:url :ipv6?])))))
+
 (deftest relative-location-forms-test
   (let [base (parsed "http://example.com/a/b")]
     (testing "network-path references"

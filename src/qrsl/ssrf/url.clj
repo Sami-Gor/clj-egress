@@ -68,24 +68,27 @@
       (if-not close
         {:error {:code :ssrf/invalid-host :message "unterminated IPv6 literal"}}
         (let [host-raw (subs authority 1 close)
-              after (subs authority (inc close))
-              groups (ip/parse-ipv6 host-raw)]
-          (cond
-            (nil? groups)
-            {:error {:code :ssrf/invalid-host :message "invalid IPv6 literal"}}
+              after (subs authority (inc close))]
+          (if (str/includes? host-raw "%")
+            {:error {:code :ssrf/invalid-host
+                     :message "IPv6 zone IDs are not supported"}}
+            (let [groups (ip/parse-ipv6 host-raw)]
+              (cond
+                (nil? groups)
+                {:error {:code :ssrf/invalid-host :message "invalid IPv6 literal"}}
 
-            (and (seq after) (not (str/starts-with? after ":")))
-            {:error {:code :ssrf/invalid-host :message "invalid authority after IPv6 literal"}}
+                (and (seq after) (not (str/starts-with? after ":")))
+                {:error {:code :ssrf/invalid-host :message "invalid authority after IPv6 literal"}}
 
-            :else
-            (let [port-str (when (str/starts-with? after ":") (subs after 1))
-                  port (parse-port port-str scheme)]
-              (if (nil? port)
-                {:error {:code :ssrf/invalid-port :message "invalid port"}}
-                {:host (ip/format-ipv6 groups)
-                 :port port
-                 :ipv6? true
-                 :ip {:version 6 :groups groups}}))))))
+                :else
+                (let [port-str (when (str/starts-with? after ":") (subs after 1))
+                      port (parse-port port-str scheme)]
+                  (if (nil? port)
+                    {:error {:code :ssrf/invalid-port :message "invalid port"}}
+                    {:host (ip/format-ipv6 groups)
+                     :port port
+                     :ipv6? true
+                     :ip {:version 6 :groups groups}}))))))))
 
     ;; Reject unbracketed IPv6 and any authority with more than one colon.
     (> (count (filter #(= % \:) authority)) 1)
