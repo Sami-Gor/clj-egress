@@ -216,6 +216,17 @@ Same as `request` but uses `HEAD` on every hop, retries with `GET` and
 discards the body on `405`/`501`, and returns `:status`, `:final-url`, `:hops`,
 `:headers` (no `:body`).
 
+### `(with-client [name client-expr] & body)`
+
+`make-client` returns a plain map so callers can keep using map operations.
+It does not implement `AutoCloseable`. Use `with-client` instead of `with-open`
+to close one client in a `finally` block, even when the body throws.
+
+```clojure
+(ssrf/with-client [client (ssrf/make-client {:budget-ms 3000})]
+  (ssrf/request client "https://example.com/" {:method :head}))
+```
+
 ### `(close! client)`
 
 Closes the client and shuts down its executor. Idempotent.
@@ -274,7 +285,7 @@ src/qrsl/ssrf/
                 post-connect check via HttpClientContext.getEndpointDetails()
                 manual redirect loop (scheme, hop cap, budget, loop detection,
                 cross-origin header stripping, bounded body reads)
-  core.clj    Public API: make-client, request, resolve-redirects, close!
+  core.clj    Public API: make-client, with-client, request, resolve-redirects, close!
 ```
 
 Request flow for one hop:
