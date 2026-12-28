@@ -142,6 +142,15 @@
           (is (false? (:ok? r)) (pr-str loc))
           (is (= :ssrf/unsupported-scheme (get-in r [:error :code])) (pr-str [loc r])))))))
 
+(deftest underscore-hostname-test
+  (let [r (url/parse-url "http://foo_bar.example/")]
+    (is (false? (:ok? r)))
+    (is (= :ssrf/invalid-host (get-in r [:error :code])) (pr-str r)))
+  (let [r (url/parse-url "http://foo-bar.example/")]
+    (is (true? (:ok? r)) (pr-str r))
+    (is (= "foo-bar.example" (get-in r [:url :host])))
+    (is (= "http://foo-bar.example/" (get-in r [:url :href])))))
+
 (deftest whitespace-validation-order-test
   (testing "parse-url validates raw input without trimming"
     (doseq [input [(str \u00A0 "http://example.com/")

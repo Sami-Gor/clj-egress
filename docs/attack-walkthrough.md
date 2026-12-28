@@ -33,7 +33,8 @@ For a single hop, the request path is:
    `http` or `https`, host/port must be valid, embedded credentials are
    refused, and ASCII-only input is required. Input is validated exactly as
    provided (no trimming); leading/trailing whitespace and Unicode whitespace
-   fail with `:ssrf/invalid-url`.
+   fail with `:ssrf/invalid-url`. Hostnames must be RFC 1123 labels, so
+   underscores fail with `:ssrf/invalid-host`.
 2. **Pure literal gate** (`check-literal-host`): if the host is an IP literal,
    it is checked against the blocklist before any DNS lookup or HttpClient
    call.

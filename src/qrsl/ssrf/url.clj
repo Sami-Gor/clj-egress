@@ -15,7 +15,7 @@
 (def default-ports {"http" 80 "https" 443})
 
 (def ^:private scheme-re #"^([A-Za-z][A-Za-z0-9+.\-]*):(.*)$")
-(def ^:private label-re #"^[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?$")
+(def ^:private label-re #"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
 (def ^:private numeric-host-re #"^[0-9.xX]+$")
 (def ^:private forbidden-chars-re #"[<>\"{}|^`\\]")
 

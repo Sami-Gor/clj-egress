@@ -439,6 +439,9 @@ $ clojure -M -e '(require (quote [qrsl.ssrf.core :as ssrf])) ... (ssrf/request c
 - **Whitespace is not trimmed.** URL and redirect `Location` inputs are
   validated exactly as provided; leading/trailing spaces and Unicode
   whitespace are rejected (`:ssrf/invalid-url` / `:ssrf/bad-redirect`).
+- **Hostnames follow RFC 1123 labels.** Underscores in hostnames are rejected
+  (`:ssrf/invalid-host`), matching `java.net.URI.getHost()`; hyphenated labels
+  remain valid.
 - **Methods:** GET and HEAD are the intended methods; no request-body
   upload API. Redirect handling switches non-GET/HEAD methods to GET on 303
   and on 301/302 as browsers do.
