@@ -29,7 +29,11 @@ See [docs/attack-walkthrough.md](docs/attack-walkthrough.md) for step-by-step SS
 
 ## Demo
 
-[![Watch the clj-egress explainer video on Vimeo](docs/assets/demo-thumbnail.jpg)](https://vimeo.com/1258544098)
+<p align="center">
+  <a href="https://vimeo.com/1258544098">
+    <img src="docs/assets/demo-thumbnail.jpg" alt="Watch the clj-egress explainer video on Vimeo" width="800">
+  </a>
+</p>
 
 ## Quick start
 
