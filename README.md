@@ -243,9 +243,9 @@ Anything unparseable, `nil`, or of an unexpected length is **blocked**
 | `:allowed-methods` | `#{:get :head}` | Instance-level method allowlist; supported methods are `:get`, `:head`, and `:post`. `:post` must be explicitly enabled for POST requests and request bodies. Cannot be overridden per call |
 | `:max-connections` | `16` | Pool size |
 | `:executor` | `nil` | Optional caller-owned `java.util.concurrent.Executor`; never shut down by `close!`. When `nil`, uses per-task virtual threads on JDK 21+ or a bounded daemon `ThreadPoolExecutor` on JDK 17+ |
-| `:user-agent` | `"qrsl-ssrf/0.1"` | User-Agent header |
-| `:headers` | `{}` | Default request headers |
-| `:follow-redirects?` | `true` | Set false to return the 3xx response as-is |
+| `:user-agent` | `"qrsl-ssrf/0.1"` | Fallback User-Agent when no explicit `User-Agent` header is supplied |
+| `:headers` | `{}` | Default request headers; per-call `:headers` merge over these case-insensitively (per-call wins; duplicate names within one map rejected; forbidden headers rejected) |
+| `:follow-redirects?` | `true` | Set false to return the 3xx response as-is, including its bounded body in `request` |
 | `:allow-loopback?` | `false` | **Test-only.** Exempts exactly `127.0.0.1` and `::1` |
 | `:allow-addresses` | `#{}` | **Test-only.** Set of IP-literal strings exempted from the blocklist |
 | `:allow-public-transition?` | `false` | Allow 6to4 with a global embedded IPv4 |
@@ -303,6 +303,37 @@ Redirect behavior:
   before the next hop is requested; empty/no body follows with sensitive
   headers stripped.
 - `resolve-redirects` rejects `:body` with `:ssrf/invalid-option`.
+
+#### Header merge semantics
+
+Header names are matched case-insensitively and normalized to lower-case.
+Client defaults (`make-client` `:headers`) and per-call `:headers` are
+merged: a per-call header overrides a client default with the same name
+(case-insensitively), and values are never appended. Case-insensitive
+duplicate names within a single supplied map — either client defaults or one
+per-call map — are rejected with `:ssrf/invalid-header`. Dropping a client
+default header per call is not supported yet (omitting per-call `:headers` or
+passing `{}`/`nil` leaves the defaults in place).
+
+Forbidden framing/routing headers (`Host`, `Content-Length`, `Connection`,
+`Transfer-Encoding`, `Upgrade`, `Proxy-Connection`, `TE`, `Trailer`,
+`Accept-Encoding`, `Expect`) are rejected case-insensitively with
+`:ssrf/invalid-header` before any request reaches Apache HttpClient; the
+client owns `Accept-Encoding: identity` and `Connection: close`. An explicit
+`User-Agent` header (client default or per-call) wins over the `:user-agent`
+option, which is only the fallback. On cross-origin redirects, `Authorization`,
+`Cookie` and `Proxy-Authorization` — including client default headers — are
+stripped.
+
+#### 3xx response bodies
+
+In `request`, a final 3xx response that is returned to the caller — with
+`:follow-redirects? false`, a 3xx response without a `Location` header, or a
+fragment-only redirect stop — includes a bounded `:body` capped by
+`:max-response-bytes` and the per-hop deadline; `:truncated?` (and the hop's
+`:truncated?`) is set accurately when the body exceeds the cap. Followed
+redirect hops still discard their bodies without reading them.
+`resolve-redirects` never returns a `:body` key.
 
 ### `(resolve-redirects client url-or-opts)` / `(resolve-redirects client url opts)`
 
@@ -458,7 +489,7 @@ Testing qrsl.ssrf.ssrf-test
 
 Testing qrsl.ssrf.url-test
 
-Ran 85 tests containing 1599 assertions.
+Ran 89 tests containing 1700 assertions.
 0 failures, 0 errors.
 ```
 
@@ -568,8 +599,18 @@ $ clojure -M -e '(require (quote [qrsl.ssrf.core :as ssrf])) ... (ssrf/request c
   positions remain valid.
 - **Paths are dot-segment normalized per RFC 3986.** `.` and `..` segments are
   removed before requests and origin comparison (for example `/a/../b` becomes
-  `/b`); fragment-only redirects return the current 3xx response without
-  another request.
+  `/b`); fragment-only redirects return the current 3xx response (with its
+  bounded body in `request` mode) without another request.
+- **Per-call headers merge with client defaults.** Header names are matched
+  case-insensitively; per-call values override client defaults without
+  appending, and duplicates within one map are rejected. There is no per-call
+  mechanism to drop a client default header yet. Forbidden client-managed
+  headers are rejected (not dropped) before reaching HttpClient.
+- **3xx response bodies in `request` mode.** Final non-followed 3xx responses
+  (`:follow-redirects? false`, a 3xx without `Location`, or a fragment-only
+  stop) return a bounded `:body` subject to `:max-response-bytes` and the
+  per-hop deadline with accurate `:truncated?`; followed redirects discard
+  bodies without reading them, and `resolve-redirects` remains bodyless.
 - **Methods and request bodies:** GET and HEAD are the default methods; POST
   is opt-in per client via `:allowed-methods` (supported methods: `:get`,
   `:head`, `:post`). Request bodies must be strings (UTF-8) or `byte[]`

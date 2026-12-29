@@ -28,6 +28,43 @@
 (def ^:private server-atom (atom nil))
 (def ^:private echo-request-hits (atom 0))
 
+(def ^:private echoed-request-headers
+  [["authorization" "Authorization"]
+   ["cookie" "Cookie"]
+   ["host" "Host"]
+   ["user-agent" "User-Agent"]
+   ["accept-encoding" "Accept-Encoding"]
+   ["connection" "Connection"]
+   ["x-default" "X-Default"]
+   ["x-call" "X-Call"]
+   ["x-mixed" "X-Mixed"]
+   ["x-extra" "X-Extra"]
+   ["te" "TE"]
+   ["upgrade" "Upgrade"]
+   ["transfer-encoding" "Transfer-Encoding"]
+   ["proxy-connection" "Proxy-Connection"]
+   ["trailer" "Trailer"]
+   ["content-length" "Content-Length"]
+   ["expect" "Expect"]])
+
+(defn- header-echo-body [ex]
+  (str/join "\n"
+            (map (fn [[k header-name]]
+                   (str k "=" (or (ts/header-value ex header-name) "none")))
+                 echoed-request-headers)))
+
+(defn- parse-header-echo [body]
+  (into {}
+        (map (fn [line]
+               (let [[k v] (str/split line #"=" 2)]
+                 [(str/lower-case k) v])))
+        (str/split-lines body)))
+
+(defn- send-redirect-with-body [^com.sun.net.httpserver.HttpExchange ex status location body]
+  (when location
+    (.set (.getResponseHeaders ex) "Location" location))
+  (ts/send-response ex status body))
+
 (defn- send-trickle-response
   "Send headers immediately with a fixed Content-Length, then write `total`
   body bytes one at a time with `delay-ms` between bytes."
@@ -86,6 +123,7 @@
         (= p "/big") (ts/send-response ex 200 (apply str (repeat 1000 "a")))
         (= p "/echo-auth") (ts/send-response ex 200 (str "auth=" (or (ts/header-value ex "Authorization") "none")))
         (= p "/echo-host") (ts/send-response ex 200 (str "host=" (or (ts/header-value ex "Host") "none")))
+        (= p "/echo-headers") (ts/send-response ex 200 (header-echo-body ex))
         (= p "/echo-request")
         (do
           (swap! echo-request-hits inc)
@@ -111,7 +149,15 @@
           (try (Thread/sleep 1200) (catch InterruptedException _ nil))
           (try (.close ex) (catch Exception _ nil)))
         (= p "/redir-same") (ts/send-redirect ex 302 "/echo-auth")
+        (= p "/redir-same-headers") (ts/send-redirect ex 302 "/echo-headers")
         (= p "/redir-cross") (ts/send-redirect ex 302 (str "http://b.test:" @port-ref "/echo-auth"))
+        (= p "/redir-cross-headers") (ts/send-redirect ex 302 (str "http://b.test:" @port-ref "/echo-headers"))
+        (= p "/redirect-with-body") (send-redirect-with-body ex 302 "/ok" "redirect-body")
+        (= p "/redirect-with-big-body") (send-redirect-with-body ex 302 "/ok" (apply str (repeat 500 "r")))
+        (= p "/no-location-big-body") (send-redirect-with-body ex 302 nil (apply str (repeat 500 "n")))
+        (= p "/fragment-only-body") (send-redirect-with-body ex 302 "#section" (apply str (repeat 500 "f")))
+        (= p "/body-chain-1") (send-redirect-with-body ex 302 "/body-chain-2" (apply str (repeat 500 "x")))
+        (= p "/body-chain-2") (send-redirect-with-body ex 302 "/ok" (apply str (repeat 500 "y")))
         (= p "/idn-redir-to-punycode") (ts/send-redirect ex 302 (str "http://xn--bcher-kva.example:" @port-ref "/echo-auth"))
         (= p "/idn-redir-to-unicode") (ts/send-redirect ex 302 (str "http://bücher.example:" @port-ref "/echo-auth"))
         (= p "/idn-redir-cross") (ts/send-redirect ex 302 (str "http://xn--mnchen-3ya.example:" @port-ref "/echo-auth"))
@@ -2119,3 +2165,198 @@
             (.close sock)
             (.close accepted))))
       (finally (ssrf/close! c)))))
+
+;; ---------------------------------------------------------------------------
+;; Pass 5: header merge semantics and 3xx body retention (issue #3, PR #30)
+;; ---------------------------------------------------------------------------
+
+(deftest header-merge-semantics-test
+  (testing "client default and per-call headers are both sent"
+    (with-client (assoc (base-opts) :headers {"X-Default" "from-default"})
+      (fn [c]
+        (let [r (ssrf/request c (url "a.test" "/echo-headers")
+                              {:headers {"X-Call" "from-call"}})
+              h (parse-header-echo (:body r))]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (= "from-default" (get h "x-default")) (pr-str h))
+          (is (= "from-call" (get h "x-call")) (pr-str h))))))
+
+  (testing "per-call Authorization overrides the client default"
+    (with-client (assoc (base-opts) :headers {"Authorization" "Bearer default"})
+      (fn [c]
+        (let [r (ssrf/request c (url "a.test" "/echo-auth")
+                              {:headers {"Authorization" "Bearer call"}})]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (= "auth=Bearer call" (:body r)))))))
+
+  (testing "mixed-case per-call override replaces the default value case-insensitively"
+    (with-client (assoc (base-opts) :headers {"X-Mixed" "from-default"
+                                              "Authorization" "Bearer default"})
+      (fn [c]
+        (let [r (ssrf/request c (url "a.test" "/echo-headers")
+                              {:headers {"x-MIXED" "from-call"
+                                         "AUTHORIZATION" "Bearer mixed-call"}})
+              h (parse-header-echo (:body r))]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (= "from-call" (get h "x-mixed")) (pr-str h))
+          (is (= "Bearer mixed-call" (get h "authorization")) (pr-str h))))))
+
+  (testing "client default Cookie is kept same-origin and stripped cross-origin"
+    (with-client (assoc (base-opts) :headers {"Cookie" "session=secret"
+                                              "Authorization" "Bearer default"})
+      (fn [c]
+        (let [r1 (ssrf/request c (url "a.test" "/redir-same-headers"))
+              h1 (parse-header-echo (:body r1))]
+          (is (true? (:ok? r1)) (pr-str r1))
+          (is (= "session=secret" (get h1 "cookie")) (pr-str h1))
+          (is (= "Bearer default" (get h1 "authorization")) (pr-str h1)))
+        (let [r2 (ssrf/request c (url "a.test" "/redir-cross-headers"))
+              h2 (parse-header-echo (:body r2))]
+          (is (true? (:ok? r2)) (pr-str r2))
+          (is (= (url "b.test" "/echo-headers") (:final-url r2)) (pr-str r2))
+          (is (= "none" (get h2 "cookie")) (pr-str h2))
+          (is (= "none" (get h2 "authorization")) (pr-str h2))))))
+
+  (testing "forbidden headers are rejected from client defaults and per-call headers"
+    (doseq [h [{"Host" "evil.example"}
+               {"Connection" "keep-alive"}
+               {"Accept-Encoding" "gzip"}
+               {"Transfer-Encoding" "chunked"}
+               {"TE" "trailers"}
+               {"Content-Length" "999"}
+               {"Expect" "100-continue"}]]
+      (let [e (try (ssrf/make-client (assoc (base-opts) :headers h))
+                   nil
+                   (catch clojure.lang.ExceptionInfo ex ex))]
+        (is (some? e) (pr-str h))
+        (is (= :ssrf/invalid-header (:code (ex-data e))) (pr-str [h (ex-data e)]))))
+    (with-client (base-opts)
+      (fn [c]
+        (doseq [h [{"Host" "evil.example"}
+                   {"Connection" "keep-alive"}
+                   {"Accept-Encoding" "gzip"}
+                   {"Transfer-Encoding" "chunked"}
+                   {"TE" "trailers"}
+                   {"Content-Length" "999"}
+                   {"Expect" "100-continue"}
+                   {"Upgrade" "h2c"}
+                   {"Proxy-Connection" "keep-alive"}
+                   {"Trailer" "X-Trailer"}]]
+          (let [r (ssrf/request c (url "a.test" "/echo-headers") {:headers h})]
+            (is (false? (:ok? r)) (pr-str h))
+            (is (= :ssrf/invalid-header (get-in r [:error :code])) (pr-str [h r])))))))
+
+  (testing "case-insensitive duplicate header names in one per-call map are rejected"
+    (with-client (base-opts)
+      (fn [c]
+        (doseq [h [{"X-Dup" "a" "x-dup" "b"}
+                   {:X-Dup "a" "x-dup" "b"}
+                   {"Authorization" "a" "AUTHORIZATION" "b"}]]
+          (let [r (ssrf/request c (url "a.test" "/ok") {:headers h})]
+            (is (false? (:ok? r)) (pr-str h))
+            (is (= :ssrf/invalid-header (get-in r [:error :code])) (pr-str [h r])))))))
+
+  (testing "case-insensitive duplicate header names in client defaults are rejected"
+    (let [e (try (ssrf/make-client (assoc (base-opts) :headers {"X-Dup" "a" "x-dup" "b"}))
+                 nil
+                 (catch clojure.lang.ExceptionInfo ex ex))]
+      (is (instance? clojure.lang.ExceptionInfo e))
+      (is (= :ssrf/invalid-header (:code (ex-data e)))))))
+
+(deftest user-agent-precedence-test
+  (testing ":user-agent is the fallback when no User-Agent header is supplied"
+    (with-client (assoc (base-opts) :user-agent "client-ua/1.0")
+      (fn [c]
+        (let [r (ssrf/request c (url "a.test" "/echo-headers"))
+              h (parse-header-echo (:body r))]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (= "client-ua/1.0" (get h "user-agent")) (pr-str h))))))
+
+  (testing "client default User-Agent header wins over :user-agent"
+    (with-client (assoc (base-opts)
+                        :user-agent "client-ua/1.0"
+                        :headers {"User-Agent" "default-header-ua/2.0"})
+      (fn [c]
+        (let [r (ssrf/request c (url "a.test" "/echo-headers"))
+              h (parse-header-echo (:body r))]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (= "default-header-ua/2.0" (get h "user-agent")) (pr-str h))))))
+
+  (testing "per-call User-Agent header wins over default header and :user-agent"
+    (with-client (assoc (base-opts)
+                        :user-agent "client-ua/1.0"
+                        :headers {"User-Agent" "default-header-ua/2.0"})
+      (fn [c]
+        (let [r (ssrf/request c (url "a.test" "/echo-headers")
+                              {:headers {"USER-AGENT" "per-call-ua/3.0"}})
+              h (parse-header-echo (:body r))]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (= "per-call-ua/3.0" (get h "user-agent")) (pr-str h)))))))
+
+(deftest non-followed-3xx-body-test
+  (testing "302 with :follow-redirects? false returns bounded body and truncation flag"
+    (with-client (assoc (base-opts) :max-response-bytes 100)
+      (fn [c]
+        (let [r (ssrf/request c (url "a.test" "/redirect-with-big-body")
+                              {:follow-redirects? false})]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (= 302 (:status r)))
+          (is (= 1 (count (:hops r))))
+          (is (= 100 (count (:body r))))
+          (is (= (apply str (repeat 100 "r")) (:body r)))
+          (is (true? (:truncated? r)))
+          (is (true? (get-in r [:hops 0 :truncated?])))))))
+
+  (testing "302 without Location returns bounded body and truncation flag"
+    (with-client (assoc (base-opts) :max-response-bytes 100)
+      (fn [c]
+        (let [r (ssrf/request c (url "a.test" "/no-location-big-body"))]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (= 302 (:status r)))
+          (is (= 1 (count (:hops r))))
+          (is (= 100 (count (:body r))))
+          (is (= (apply str (repeat 100 "n")) (:body r)))
+          (is (true? (:truncated? r)))))))
+
+  (testing "small final 3xx body is returned untruncated"
+    (with-client (base-opts)
+      (fn [c]
+        (let [r (ssrf/request c (url "a.test" "/redirect-with-body")
+                              {:follow-redirects? false})]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (= "redirect-body" (:body r)))
+          (is (false? (:truncated? r)))))))
+
+  (testing "fragment-only redirect returns bounded body in one hop"
+    (with-client (assoc (base-opts) :max-response-bytes 64)
+      (fn [c]
+        (let [r (ssrf/request c (url "a.test" "/fragment-only-body"))]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (= 302 (:status r)))
+          (is (= 1 (count (:hops r))))
+          (is (= (url "a.test" "/fragment-only-body") (:final-url r)))
+          (is (= "#section" (get-in r [:headers "location"])))
+          (is (= 64 (count (:body r))))
+          (is (= (apply str (repeat 64 "f")) (:body r)))
+          (is (true? (:truncated? r)))
+          (is (true? (get-in r [:hops 0 :truncated?])))))))
+
+  (testing "followed 302 chain still discards intermediate bodies without reading"
+    (with-client (assoc (base-opts) :max-response-bytes 100)
+      (fn [c]
+        (let [r (ssrf/request c (url "a.test" "/body-chain-1"))]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (= 200 (:status r)))
+          (is (= "hello" (:body r)))
+          (is (false? (:truncated? r)))
+          (is (= 3 (count (:hops r))))
+          (is (= [302 302 200] (mapv :status (:hops r))))
+          (is (= [false false false] (mapv :truncated? (:hops r)))))))))
+
+(deftest resolve-redirects-omits-body-test
+  (with-client (base-opts)
+    (fn [c]
+      (doseq [path ["/redirect-with-body" "/no-location-big-body" "/fragment-only-body"]]
+        (let [r (ssrf/resolve-redirects c (url "a.test" path))]
+          (is (true? (:ok? r)) (pr-str [path r]))
+          (is (not (contains? r :body)) (pr-str [path r])))))))
