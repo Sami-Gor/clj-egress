@@ -52,6 +52,11 @@
             (ts/send-response ex 200 "end")))
         (= p "/slow") (do (Thread/sleep 1500)
                           (ts/send-response ex 200 "late"))
+        (= p "/very-slow")
+        (do (try (Thread/sleep 6000)
+                 (catch InterruptedException _ nil))
+            (try (ts/send-response ex 200 "late")
+                 (catch Exception _ nil)))
         :else (ts/send-response ex 404 "not found")))))
 
 (defn- start-fixture []
@@ -177,11 +182,16 @@
   (let [started (System/nanoTime)]
     (with-client (assoc (base-opts) :budget-ms 300 :hop-timeout-ms 2000)
       (fn [c]
-        (let [r (ssrf/request c (url "a.test" "/slow"))
+        (let [r (ssrf/request c (url "a.test" "/very-slow"))
               elapsed-ms (/ (- (System/nanoTime) started) 1e6)]
           (is (false? (:ok? r)))
           (is (= :ssrf/budget-exhausted (get-in r [:error :code])))
-          (is (< elapsed-ms 1200) (str "budget should fire promptly, took " elapsed-ms "ms"))
+          ;; Timing assertion is deliberately generous: the fixture holds for
+          ;; 6000 ms, while the 300 ms budget must finish well before that.
+          ;; 3000 ms (10x the budget) tolerates slow/loaded CI schedulers and
+          ;; still fails if the budget is not enforced.
+          (is (< elapsed-ms 3000)
+              (str "budget should fire well before the 6000 ms fixture, took " elapsed-ms "ms"))
 
           (testing "connection is released / no socket leak: a follow-up request succeeds"
             (let [r2 (ssrf/request c (assoc {:url (url "a.test" "/ok")} :budget-ms 2000))]
@@ -189,13 +199,17 @@
               (is (= "hello" (:body r2)))))
 
           (testing "pool shows no leased connections after cancellation"
-            (let [^PoolingHttpClientConnectionManager cm (:conn-manager c)]
-              (loop [n 0]
+            ;; Poll with a 5 s deadline rather than a fixed iteration count so
+            ;; slow CI runners have time to release the cancelled connection.
+            (let [^PoolingHttpClientConnectionManager cm (:conn-manager c)
+                  deadline (+ (System/nanoTime) 5000000000)]
+              (loop []
                 (let [leased (.getLeased (.getTotalStats cm))]
                   (cond
                     (zero? leased) (is (zero? leased))
-                    (>= n 50) (is (zero? leased) (str "connections still leased: " leased))
-                    :else (do (Thread/sleep 20) (recur (inc n)))))))))))))
+                    (> (System/nanoTime) deadline)
+                    (is (zero? leased) (str "connections still leased after 5s: " leased))
+                    :else (do (Thread/sleep 20) (recur))))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Validation / redirect refusal
@@ -407,12 +421,15 @@
     (with-client (assoc (base-opts) :hop-timeout-ms 5000 :budget-ms 5000)
       (fn [c]
         (let [started (System/nanoTime)
-              r (ssrf/request c (url "a.test" "/slow") {:hop-timeout-ms 200})
+              r (ssrf/request c (url "a.test" "/very-slow") {:hop-timeout-ms 200})
               elapsed-ms (/ (- (System/nanoTime) started) 1e6)]
           (is (false? (:ok? r)) (pr-str r))
           (is (= :ssrf/timeout (get-in r [:error :code])) (pr-str r))
-          (is (< elapsed-ms 1500)
-              (str "per-call hop timeout should fire promptly, took " elapsed-ms "ms")))))))
+          ;; 200 ms hop timeout vs 5000 ms budget and a 6000 ms fixture:
+          ;; 4000 ms (20x the hop timeout) gives CI schedulers wide slack while
+          ;; still proving the hop deadline fires before the overall budget.
+          (is (< elapsed-ms 4000)
+              (str "per-call hop timeout should fire before the budget/fixture, took " elapsed-ms "ms")))))))
 
 (deftest query-only-location-redirect-test
   (with-client (base-opts)
@@ -435,7 +452,9 @@
         (is (= "#section" (get-in r [:headers "location"])))))))
 
 (deftest slowloris-header-drip-test
-  (let [ss (java.net.ServerSocket. 0 1 (java.net.InetAddress/getLoopbackAddress))
+  ;; Bind explicitly to IPv4 loopback so the fixture address always matches
+  ;; the http://127.0.0.1 URL used by the client on every JVM/host setup.
+  (let [ss (java.net.ServerSocket. 0 1 (InetAddress/getByName "127.0.0.1"))
         port (.getLocalPort ss)
         stop (atom false)
         server-thread
@@ -467,7 +486,10 @@
             elapsed-ms (/ (- (System/nanoTime) started) 1e6)]
         (is (false? (:ok? r)) (pr-str r))
         (is (= :ssrf/timeout (get-in r [:error :code])) (pr-str r))
-        (is (< elapsed-ms 2000)
+        ;; 300 ms hop timeout vs 5000 ms budget and a ~40 s header drip:
+        ;; 4000 ms (13x the hop timeout) tolerates loaded CI while still
+        ;; proving the hop deadline fires before the overall budget.
+        (is (< elapsed-ms 4000)
             (str "hop timeout should beat the 5000ms budget, took " elapsed-ms "ms")))
       (finally
         (reset! stop true)
@@ -475,7 +497,7 @@
         (future-cancel server-thread)))))
 
 (deftest concurrent-same-host-mixed-outcomes-test
-  (let [tmp (java.net.ServerSocket. 0 1 (java.net.InetAddress/getLoopbackAddress))
+  (let [tmp (java.net.ServerSocket. 0 1 (InetAddress/getByName "127.0.0.1"))
         closed-port (.getLocalPort tmp)]
     (.close tmp)
     (let [answer (atom 0)

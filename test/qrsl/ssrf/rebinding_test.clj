@@ -157,37 +157,44 @@
 ;; Redirect from an allowed host to loopback
 ;; ---------------------------------------------------------------------------
 
-(defn- candidate-bind-hosts []
+(defn- candidate-bind-hosts
+  "Ordered bind candidates for an allowed (non-127.0.0.1) local test host.
+  Prefer 127.0.0.2, which Linux's 127/8 loopback accepts without IPv6; then
+  ::1 (for hosts where 127.0.0.2 is not assignable, e.g. default macOS); then
+  a non-loopback local address as a last resort. Tests skip explicitly when
+  none of the candidates can bind."
+  []
   (let [local (try
                 (let [addr (InetAddress/getLocalHost)]
                   (when-not (.isLoopbackAddress addr)
                     (.getHostAddress addr)))
                 (catch Exception _ nil))]
-    (cond-> ["::1"] local (conj local))))
+    (distinct (cond-> ["127.0.0.2" "::1"] local (conj local)))))
 
 (defn- try-start-server [host handler]
   (try
     (ts/start-server host handler)
     (catch Exception _ nil)))
 
+(defn- start-allowed-server
+  "Start `handler` on the first bindable candidate host, returning its server
+  state, or nil when the environment cannot bind any allowed test host."
+  [handler]
+  (some (fn [host]
+          (try-start-server host handler))
+        (candidate-bind-hosts)))
+
 (deftest redirect-to-loopback-test
   (let [port-b (blocked-port)
         before (.get counter)
-        started (atom nil)
-        allow-host (atom nil)]
-    (try
-      (doseq [host (candidate-bind-hosts)
-              :when (nil? @started)]
-        (let [state (try-start-server
-                     host
-                     (fn [ex]
-                       (ts/send-redirect ex 302 (str "http://127.0.0.1:" port-b "/"))))]
-          (when state
-            (reset! started state)
-            (reset! allow-host host))))
-      (is (some? @started) "could not bind an allowed test host (tried ::1 and local address)")
-      (when @started
-        (let [{:keys [host port]} @started
+        started (start-allowed-server
+                 (fn [ex]
+                   (ts/send-redirect ex 302 (str "http://127.0.0.1:" port-b "/"))))]
+    (if-not started
+      (println "SKIP redirect-to-loopback-test: no bindable allowed test host"
+               "(tried 127.0.0.2, ::1, and any non-loopback local address)")
+      (try
+        (let [{:keys [host port]} started
               host-url (if (str/includes? host ":")
                          (str "[" host "]")
                          host)
@@ -203,9 +210,9 @@
           (is (= 2 (count (:hops r))) "the allowed hop plus the blocked hop are recorded")
           (is (= 302 (get-in r [:hops 0 :status])))
           (is (true? (get-in r [:hops 1 :blocked])))
-          (is (= before (.get counter)) "127.0.0.1 received zero connections via redirect")))
-      (finally
-        (when @started (ts/stop-server @started))))))
+          (is (= before (.get counter)) "127.0.0.1 received zero connections via redirect"))
+        (finally
+          (ts/stop-server started))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Defense in depth: post-connect peer-IP verification
@@ -316,19 +323,15 @@
 (deftest two-hop-dns-rebinding-test
   (let [port-b (blocked-port)
         before (.get counter)
-        started (atom nil)]
-    (try
-      ;; Hop 1 is an allowed host (bound on ::1 or the host's LAN address).
-      (doseq [host (candidate-bind-hosts)
-              :when (nil? @started)]
-        (let [state (try-start-server
-                     host
-                     (fn [ex]
-                       (ts/send-redirect ex 302 (str "http://hop2.test:" port-b "/"))))]
-          (when state (reset! started state))))
-      (is (some? @started) "could not bind an allowed test host")
-      (when @started
-        (let [{:keys [host port]} @started
+        started (start-allowed-server
+                 (fn [ex]
+                   (ts/send-redirect ex 302 (str "http://hop2.test:" port-b "/"))))]
+    (if-not started
+      (println "SKIP two-hop-dns-rebinding-test: no bindable allowed test host"
+               "(tried 127.0.0.2, ::1, and any non-loopback local address)")
+      (try
+        ;; Hop 1 is an allowed host (bound on 127.0.0.2, ::1, or the host's LAN address).
+        (let [{:keys [host port]} started
               calls (atom {"hop1.test" 0 "hop2.test" 0})
               resolver (fn [h]
                          (swap! calls update h (fnil inc 0))
@@ -354,6 +357,6 @@
           (is (= 1 (get @calls "hop1.test")) "one lookup for hop 1")
           (is (= 1 (get @calls "hop2.test")) "one lookup for hop 2")
           (is (= 2 (reduce + (vals @calls))) "strictly one lookup per hop")
-          (is (= before (.get counter)) "127.0.0.1 received zero connections via the rebinding hop")))
-      (finally
-        (when @started (ts/stop-server @started))))))
+          (is (= before (.get counter)) "127.0.0.1 received zero connections via the rebinding hop"))
+        (finally
+          (ts/stop-server started))))))
