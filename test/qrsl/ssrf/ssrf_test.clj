@@ -41,6 +41,14 @@
         (= p "/head-405") (if (= method "HEAD")
                             (ts/send-response ex 405 "")
                             (ts/send-response ex 200 "get-fallback"))
+        (str/starts-with? p "/head-redirect/")
+        (let [status (parse-long (subs p 15))]
+          (if (= method "HEAD")
+            (ts/send-response ex status "")
+            (ts/send-redirect ex 302 "/head-required")))
+        (= p "/head-required") (if (= method "HEAD")
+                                 (ts/send-response ex 200 "head-ok")
+                                 (ts/send-response ex 405 "head-only"))
         (= p "/echo-method") (ts/send-response ex 200 (str "method=" method))
         (str/starts-with? p "/redir-status/")
         (let [status (parse-long (subs p 14))]
@@ -277,6 +285,20 @@
           (is (= 200 (:status r)))
           (is (= (url "a.test" "/ok") (:final-url r)))
           (is (= 3 (count (:hops r)))))))))
+
+(deftest resolve-redirects-preserves-head-after-fallback-test
+  (with-client (base-opts)
+    (fn [c]
+      (doseq [status [405 501]]
+        (testing (str "hop 2 uses HEAD after hop 1 " status " fallback and redirect")
+          (let [r (ssrf/resolve-redirects c (url "a.test" (str "/head-redirect/" status)))]
+            (is (true? (:ok? r)) (pr-str r))
+            (is (= 200 (:status r)))
+            (is (= 2 (count (:hops r))))
+            (is (= [302 200] (mapv :status (:hops r))))
+            (is (= ["GET" "HEAD"] (mapv :method (:hops r))))
+            (is (= (url "a.test" "/head-required") (:final-url r)))
+            (is (not (contains? r :body)))))))))
 
 (deftest connection-failure-is-total-test
   (with-client (assoc (base-opts) :budget-ms 2000 :hop-timeout-ms 500)
