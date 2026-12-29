@@ -10,7 +10,15 @@ When your app previews a link, fetches a feed, or follows a URL from a QR code, 
 
 clj-egress is a small Clojure/JVM HTTP client for features that need to fetch untrusted links. It checks where each request is going, applies the same checks to every redirect, and limits how long it waits and how much it reads. It supports GET and HEAD; it’s a layer of protection, not a replacement for network-level controls.
 
-### How it works
+## Demo
+
+<p align="center">
+  <a href="https://vimeo.com/1258544098">
+    <img src="docs/assets/demo-thumbnail.jpg" alt="Watch the clj-egress explainer video on Vimeo" width="800">
+  </a>
+</p>
+
+## How it works
 
 At connection time, a custom Apache HttpClient 5 DnsResolver validates every address returned for a hostname. The client connects using those same validated addresses rather than resolving the name again. That prevents a DNS answer from changing between the safety check and the connection. The client also checks the connected peer before processing the response in its handler, and removes Authorization, Cookie, and Proxy-Authorization when a redirect crosses origins.
 
@@ -26,14 +34,6 @@ See [docs/attack-walkthrough.md](docs/attack-walkthrough.md) for step-by-step SS
 **Artifact:** `io.github.sami-gor/clj-egress` · **Root namespace:** `qrsl.ssrf` · **Runtime:** Clojure 1.12.8, JDK 21+ (virtual threads), Apache HttpClient 5.6.6.
 
 ---
-
-## Demo
-
-<p align="center">
-  <a href="https://vimeo.com/1258544098">
-    <img src="docs/assets/demo-thumbnail.jpg" alt="Watch the clj-egress explainer video on Vimeo" width="800">
-  </a>
-</p>
 
 ## Quick start
 
