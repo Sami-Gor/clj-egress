@@ -27,6 +27,10 @@ See [docs/attack-walkthrough.md](docs/attack-walkthrough.md) for step-by-step SS
 
 ---
 
+## Demo
+
+[![Watch the clj-egress explainer video on Vimeo](docs/assets/demo-thumbnail.jpg)](https://vimeo.com/1258544098)
+
 ## Quick start
 
 ### Add the dependency
