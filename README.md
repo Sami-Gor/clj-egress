@@ -93,8 +93,36 @@ To build from source instead, see [Building and packaging](#building-and-packagi
     (ssrf/close! client)))
 ```
 
-`clj-egress` uses SLF4J through HttpClient; add any SLF4J binding in your
-application (the test alias uses `slf4j-nop`).
+### SLF4J logging
+
+`clj-egress` does not declare or bundle an SLF4J binding. It uses SLF4J only
+through Apache HttpClient 5.6.6, which contributes `slf4j-api` 1.7.36 as a
+transitive dependency; the published POM's direct runtime dependencies are
+only `org.clojure/clojure` and
+`org.apache.httpcomponents.client5/httpclient5`. This repository's `:test`
+alias includes `org.slf4j/slf4j-nop` 1.7.36 only for tests.
+
+Without a binding, requests still work and SLF4J falls back to its
+no-operation logger, but SLF4J 1.7 prints
+`Failed to load class "org.slf4j.impl.StaticLoggerBinder"` once to stderr.
+Add a binding in your application to emit or suppress logs (for example
+`org.slf4j/slf4j-nop` 1.7.36, `slf4j-simple`, or Logback).
+
+**SLF4J 2.x override evaluation (Apache HttpClient 5.6.6 / httpcore5 5.4.4):
+compatible.** Overriding the transitive `slf4j-api` 1.7.36 to
+`org.slf4j/slf4j-api` 2.0.19 together with an SLF4J 2.x provider (tested with
+`org.slf4j/slf4j-nop` 2.0.19) loads cleanly, emits no binding warning, and
+completes a real request. To use SLF4J 2.x in a consumer project, pin both the
+API and a 2.x provider, for example:
+
+```clojure
+{:deps {org.slf4j/slf4j-api {:mvn/version "2.0.19"}
+        org.slf4j/slf4j-nop {:mvn/version "2.0.19"}}}
+```
+
+The consumer smoke test `./scripts/check-slf4j.sh` exercises three cases:
+no binding (expected warning plus working request), `slf4j-nop` 1.7.36, and
+the SLF4J 2.0.19 override with `slf4j-nop` 2.0.19.
 
 ---
 
@@ -112,9 +140,10 @@ clojure -T:build install  # install io.github.sami-gor/clj-egress 0.1.0 into ~/.
 `target/classes/META-INF/maven/io.github.sami-gor/clj-egress/pom.xml` with MIT license
 metadata and SCM URL `https://github.com/Sami-Gor/clj-egress`. Its only runtime
 dependencies are `org.clojure/clojure` and
-`org.apache.httpcomponents.client5/httpclient5`. The CI workflow at
-`.github/workflows/ci.yml` runs clj-kondo, the reflection check, the full test
-suite and this packaging check on JDK 21 (Temurin).
+`org.apache.httpcomponents.client5/httpclient5` (no SLF4J binding is declared
+or bundled). The CI workflow at `.github/workflows/ci.yml` runs clj-kondo, the
+reflection check, the full test suite, the SLF4J consumer smoke test
+(`./scripts/check-slf4j.sh`) and this packaging check on JDK 21 (Temurin).
 
 ---
 
