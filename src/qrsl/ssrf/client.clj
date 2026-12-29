@@ -984,7 +984,9 @@
                                             :else
                                             (let [cross? (not (url/same-origin? cur next-url))
                                                   headers' (if cross? (url/strip-sensitive-headers headers) headers)
-                                                  method' (next-method status (:method resp))]
+                                                  method' (if (= mode :resolve-redirects)
+                                                            "HEAD"
+                                                            (next-method status (:method resp)))]
                                               (recur next-url
                                                      hops'
                                                      (inc redirects)
