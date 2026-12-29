@@ -73,6 +73,9 @@ jobs:
       - name: Test suite
         run: clojure -M:test
 
+      - name: SLF4J binding smoke test
+        run: ./scripts/check-slf4j.sh
+
       - name: Packaging check (tools.build jar)
         shell: bash
         run: |
@@ -82,6 +85,10 @@ jobs:
           test -s "$jar_file"
           ls -l "$jar_file"
           jar tf "$jar_file" | grep -qx 'META-INF/LICENSE'
+          if jar tf "$jar_file" | grep -qi 'slf4j'; then
+            echo "SLF4J binding/classes leaked into JAR" >&2
+            exit 1
+          fi
           grep -q '<artifactId>clj-egress</artifactId>' target/classes/META-INF/maven/io.github.sami-gor/clj-egress/pom.xml
           python3 - <<'PY'
           import xml.etree.ElementTree as ET
@@ -92,6 +99,7 @@ jobs:
           expected = [('org.clojure', 'clojure'),
                       ('org.apache.httpcomponents.client5', 'httpclient5')]
           assert sorted(deps) == sorted(expected), f"unexpected POM dependencies: {deps}"
-          print("POM runtime dependencies verified:", deps)
+          assert not any('slf4j' in a for _, a in deps), f"SLF4J binding leaked into POM: {deps}"
+          print("POM runtime dependencies verified (no SLF4J binding):", deps)
           PY
           echo "JAR (including META-INF/LICENSE) and pom.xml verified"
