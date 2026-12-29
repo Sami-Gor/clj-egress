@@ -14,11 +14,7 @@ clj-egress is a small Clojure/JVM HTTP client for features that need to fetch un
 
 ## Demo
 
-<p align="center">
-  <a href="https://vimeo.com/1258544098">
-    <img src="docs/assets/demo-preview.gif" alt="Preview of the clj-egress explainer: click to watch the full video on Vimeo" width="720">
-  </a>
-</p>
+[![Watch the clj-egress Explanation video on Vimeo](docs/assets/demo-thumbnail.jpg)](https://vimeo.com/1258544098)
 
 ## How it works
 
