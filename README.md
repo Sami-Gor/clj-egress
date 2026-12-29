@@ -1,6 +1,8 @@
 # clj-egress
 
-<img src="docs/assets/clj-egress-logo.png" alt="clj-egress by QR Labs" width="520">
+<p align="center">
+  <img src="docs/assets/clj-egress-logo.png" alt="clj-egress by QR Labs" width="420">
+</p>
 
 [![CI](https://github.com/Sami-Gor/clj-egress/actions/workflows/ci.yml/badge.svg)](https://github.com/Sami-Gor/clj-egress/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/Sami-Gor/clj-egress?label=release)](https://github.com/Sami-Gor/clj-egress/releases) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![Clojars Project](https://img.shields.io/clojars/v/io.github.sami-gor/clj-egress.svg)](https://clojars.org/io.github.sami-gor/clj-egress) [![Sponsor on Ko-fi](https://img.shields.io/badge/Sponsor-Ko--fi-FF5E5B?logo=kofi&logoColor=white)](https://ko-fi.com/skylinelab) [![Runtime: JDK 21+ / Clojure 1.12](https://img.shields.io/badge/runtime-JDK%2021%2B%20%2F%20Clojure%201.12-informational)](#)
 
