@@ -71,7 +71,14 @@ jobs:
           echo "No reflection warnings"
 
       - name: Test suite
-        run: clojure -M:test
+        shell: bash
+        run: |
+          set -euo pipefail
+          clojure -M:test 2>&1 | tee test-output.txt
+          if grep -qE '^SKIP (redirect-to-loopback-test|two-hop-dns-rebinding-test):' test-output.txt; then
+            echo "Test run reported SKIP: an environment-dependent test did not execute (see test-output.txt)" >&2
+            exit 1
+          fi
 
       - name: SLF4J binding smoke test
         run: ./scripts/check-slf4j.sh
