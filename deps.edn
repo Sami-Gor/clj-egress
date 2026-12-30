@@ -8,6 +8,14 @@
                       org.slf4j/slf4j-nop {:mvn/version "1.7.36"}}
          :main-opts ["-m" "cognitect.test-runner"]
          :exec-fn cognitect.test-runner.api/test}
+  ;; Code coverage with Cloverage; writes target/coverage/codecov.json.
+  :cov {:extra-paths ["test"]
+        :extra-deps {cloverage/cloverage {:mvn/version "1.2.4"}
+                     org.slf4j/slf4j-nop {:mvn/version "1.7.36"}}
+        :main-opts ["-m" "cloverage.coverage"
+                    "--src-ns-path" "src"
+                    "--test-ns-path" "test"
+                    "--codecov"]}
   :build {:deps {io.github.clojure/tools.build {:mvn/version "0.10.14"}
                   slipset/deps-deploy {:mvn/version "0.2.5"}}
           :ns-default build}}}

@@ -77,3 +77,18 @@ We welcome good-faith security research conducted against your own local
 instances and test fixtures. Do not test against third-party systems, do not
 exfiltrate data, and do not degrade services. We will not pursue legal action
 for good-faith research that follows this policy.
+
+## Automated Security Checks
+
+The repository runs these automated checks:
+
+- **OpenSSF Scorecard** (`.github/workflows/scorecard.yml`) scores supply-chain
+  practices on pushes to `main`, branch protection changes, and weekly. Results
+  are published to the Scorecard API and uploaded to GitHub code scanning.
+- **Dependabot** (`.github/dependabot.yml`) checks GitHub Actions versions
+  weekly. It does not cover `deps.edn`, which Dependabot cannot read.
+- **OSV-Scanner** (`.github/workflows/osv-scanner.yml`) checks the runtime
+  dependencies declared in `deps.edn` (via a generated `pom.xml`) against the
+  OSV database on pull requests, pushes to `main`, and weekly.
+- **clj-kondo** runs in CI (`.github/workflows/ci.yml`) and fails on any lint
+  warning or error.

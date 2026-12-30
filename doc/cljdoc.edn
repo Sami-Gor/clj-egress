@@ -1,0 +1,5 @@
+;; cljdoc configuration: https://cljdoc.org/d/cljdoc/cljdoc/CURRENT/doc/userguide/for-library-authors
+;; Article paths are relative to the repository root, not to this doc/ directory.
+{:cljdoc.doc/tree [["Readme" {:file "README.md"}]
+                   ["Changelog" {:file "CHANGELOG.md"}]
+                   ["Attack walkthrough" {:file "docs/attack-walkthrough.md"}]]}
