@@ -449,3 +449,85 @@
                         (range 8))]
        (blocked-ipv6? groups opts))
      :else true)))
+
+;; ---------------------------------------------------------------------------
+;; Custom policy CIDR parsing / matching
+;; ---------------------------------------------------------------------------
+
+(defn- cidr-v4-mask ^long [prefix]
+  (if (zero? (long prefix))
+    0
+    (bit-and 0xffffffff (bit-not (dec (bit-shift-left 1 (- 32 (long prefix))))))))
+
+(defn parse-cidr
+  "Parse an IPv4/IPv6 address literal or CIDR range (for example
+  `\"192.0.2.10/32\"` or `\"2001:db8::/48\"`). Literals without `/` are treated
+  as /32 (IPv4) or /128 (IPv6). Returns a map accepted by
+  `cidr-matches-bytes?`, or nil when invalid (including zone IDs and
+  surrounding whitespace)."
+  [s]
+  (when (and (string? s)
+             (seq s)
+             (= s (str/trim s))
+             (not (str/includes? s "%")))
+    (let [parts (str/split s #"/" -1)]
+      (when (<= 1 (count parts) 2)
+        (let [addr (nth parts 0)
+              len-str (when (= 2 (count parts)) (nth parts 1))
+              len (when (or (nil? len-str) (re-matches #"[0-9]{1,3}" len-str))
+                    (if len-str (Long/parseLong len-str) nil))
+              v6? (str/includes? addr ":")]
+          (cond
+            (and len-str (nil? len)) nil
+            v6?
+            (let [groups (parse-ipv6 addr)
+                  prefix (if len-str len 128)
+                  prefix (int prefix)]
+              (when (and groups (<= 0 prefix 128))
+                (let [^BigInteger bi (groups->bigint groups)
+                      size (- 128 prefix)
+                      shifted (if (zero? size)
+                                bi
+                                (.shiftRight bi (int size)))]
+                  {:version 6
+                   :prefix prefix
+                   :network-shifted shifted})))
+            :else
+            (let [n (parse-ipv4 addr)
+                  prefix (if len-str len 32)
+                  prefix (int prefix)]
+              (when (and n (<= 0 prefix 32))
+                (let [mask (cidr-v4-mask prefix)
+                      network (bit-and (long n) mask)]
+                  {:version 4
+                   :prefix prefix
+                   :network (long network)
+                   :mask mask})))))))))
+
+(defn cidr-matches-bytes?
+  "True when a 4- or 16-byte address lies inside a parsed CIDR map returned by
+  `parse-cidr`."
+  [cidr ^bytes b]
+  (cond
+    (or (not (map? cidr)) (nil? b)) false
+
+    (and (= 4 (:version cidr)) (= 4 (alength b)))
+    (let [n (bit-or (bit-shift-left (bit-and (long (aget b 0)) 0xff) 24)
+                    (bit-shift-left (bit-and (long (aget b 1)) 0xff) 16)
+                    (bit-shift-left (bit-and (long (aget b 2)) 0xff) 8)
+                    (bit-and (long (aget b 3)) 0xff))]
+      (= (bit-and n (long (:mask cidr))) (long (:network cidr))))
+
+    (and (= 6 (:version cidr)) (= 16 (alength b)))
+    (let [groups (mapv (fn [i]
+                         (bit-or (bit-shift-left (bit-and (long (aget b (* 2 i))) 0xff) 8)
+                                 (bit-and (long (aget b (inc (* 2 i)))) 0xff)))
+                       (range 8))
+          ^BigInteger bi (groups->bigint groups)
+          prefix (int (:prefix cidr))]
+      (if (zero? prefix)
+        true
+        (.equals (.shiftRight bi (- 128 prefix))
+                 ^BigInteger (:network-shifted cidr))))
+
+    :else false))

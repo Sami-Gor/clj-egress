@@ -7,7 +7,7 @@
   redirect resolution. It never performs IO."
   (:require [clojure.string :as str]
             [qrsl.ssrf.ip :as ip])
-  (:import (java.net URI URISyntaxException)
+  (:import (java.net IDN URI URISyntaxException)
            (java.util Locale)))
 
 (def max-url-length 8192)
@@ -47,18 +47,39 @@
       (when (and (>= p 1) (<= p 65535))
         (int p)))))
 
+(defn- valid-punycode-label?
+  "Verify `label` is a well-formed `xn--` A-label: it must decode to a
+  different Unicode label and round-trip through IDN/toASCII with STD3 rules."
+  [^String label]
+  (try
+    (let [unicode (IDN/toUnicode label)
+          ascii (IDN/toASCII ^String unicode IDN/USE_STD3_ASCII_RULES)]
+      (and (string? unicode)
+           (not= unicode label)
+           (string? ascii)
+           (= label (lower-case ascii))))
+    (catch Exception _ false)))
+
+(defn- valid-hostname-label? [label]
+  (and (<= 1 (count label) 63)
+       (re-matches label-re label)
+       (not (str/starts-with? label "-"))
+       (not (str/ends-with? label "-"))
+       (let [double-hyphen? (and (>= (count label) 4)
+                                 (= "--" (subs label 2 4)))]
+         (if double-hyphen?
+           (and (str/starts-with? label "xn--")
+                (valid-punycode-label? label))
+           true))))
+
 (defn- normalize-hostname [host]
-  (let [h (lower-case host)
-        h (if (str/ends-with? h ".") (subs h 0 (dec (count h))) h)]
+  (let [h (lower-case host)]
     (when (and (seq h)
                (<= (count h) 253)
                (not (str/includes? h "%"))
                (not (str/includes? h "..")))
       (let [labels (str/split h #"\." -1)]
-        (when (every? (fn [label]
-                        (and (<= 1 (count label) 63)
-                             (re-matches label-re label)))
-                      labels)
+        (when (every? valid-hostname-label? labels)
           h)))))
 
 (defn- parse-authority [authority scheme]
@@ -107,9 +128,7 @@
         {:error {:code :ssrf/invalid-host :message "missing host"}}
 
         :else
-        (let [v4 (or (ip/parse-ipv4 host-raw)
-                     (when (str/ends-with? host-raw ".")
-                       (ip/parse-ipv4 (subs host-raw 0 (dec (count host-raw))))))]
+        (let [v4 (ip/parse-ipv4 host-raw)]
           (cond
             v4 {:host (ip/format-ipv4 v4)
                 :port port

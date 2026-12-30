@@ -3,11 +3,17 @@
             [clojure.test :refer [deftest is testing use-fixtures]]
             [qrsl.ssrf.client :as client]
             [qrsl.ssrf.core :as ssrf]
-            [qrsl.ssrf.test-support :as ts])
+            [qrsl.ssrf.ip :as ip]
+            [qrsl.ssrf.test-support :as ts]
+            [qrsl.ssrf.url :as qurl])
   (:import (com.sun.net.httpserver HttpHandler HttpsConfigurator HttpsExchange HttpsServer)
+           (java.io IOException)
            (java.net InetAddress)
            (java.security KeyStore)
            (java.util Locale)
+           (java.util.concurrent Callable Executor ExecutorService Executors
+                                 FutureTask ThreadFactory ThreadPoolExecutor
+                                 TimeUnit)
            (javax.net.ssl ExtendedSSLSession KeyManagerFactory SNIHostName SSLContext)
            (org.apache.hc.client5.http.impl.io PoolingHttpClientConnectionManager)))
 
@@ -18,6 +24,37 @@
 (def ^:private port-atom (atom nil))
 (def ^:private server-atom (atom nil))
 
+(defn- send-trickle-response
+  "Send headers immediately with a fixed Content-Length, then write `total`
+  body bytes one at a time with `delay-ms` between bytes."
+  [^com.sun.net.httpserver.HttpExchange ex total delay-ms]
+  (.sendResponseHeaders ex 200 (int total))
+  (let [os (.getResponseBody ex)]
+    (try
+      (loop [i 0]
+        (when (< i total)
+          (.write os (int \a))
+          (.flush os)
+          (when (< (inc i) total)
+            (let [interrupted? (try
+                                 (Thread/sleep (long delay-ms))
+                                 false
+                                 (catch InterruptedException _ true))]
+              (when-not interrupted?
+                (recur (inc i)))))))
+      (catch IOException _ nil)
+      (finally
+        (try (.close os) (catch Exception _ nil))
+        (try (.close ex) (catch Exception _ nil))))))
+
+(defn- send-typed-response [^com.sun.net.httpserver.HttpExchange ex status content-type body]
+  (when content-type
+    (.set (.getResponseHeaders ex) "Content-Type" content-type))
+  (ts/send-response ex status body))
+
+(def ^:private binary-bytes
+  (byte-array (map unchecked-byte [0 1 2 127 128 254 255 65 66 67])))
+
 (defn- make-handler [port-ref]
   (fn [^com.sun.net.httpserver.HttpExchange ex]
     (let [p (ts/path ex)
@@ -26,8 +63,20 @@
         (= p "/ok") (ts/send-response ex 200 "hello")
         (= p "/big") (ts/send-response ex 200 (apply str (repeat 1000 "a")))
         (= p "/echo-auth") (ts/send-response ex 200 (str "auth=" (or (ts/header-value ex "Authorization") "none")))
+        (= p "/echo-host") (ts/send-response ex 200 (str "host=" (or (ts/header-value ex "Host") "none")))
         (= p "/redir-same") (ts/send-redirect ex 302 "/echo-auth")
         (= p "/redir-cross") (ts/send-redirect ex 302 (str "http://b.test:" @port-ref "/echo-auth"))
+        (= p "/idn-redir-to-punycode") (ts/send-redirect ex 302 (str "http://xn--bcher-kva.example:" @port-ref "/echo-auth"))
+        (= p "/idn-redir-to-unicode") (ts/send-redirect ex 302 (str "http://bücher.example:" @port-ref "/echo-auth"))
+        (= p "/idn-redir-cross") (ts/send-redirect ex 302 (str "http://xn--mnchen-3ya.example:" @port-ref "/echo-auth"))
+        (= p "/redir-protocol-relative") (ts/send-redirect ex 302 (str "//b.test:" @port-ref "/echo-auth"))
+        (= p "/redir-protocol-relative-same") (ts/send-redirect ex 302 (str "//a.test:" @port-ref "/echo-auth"))
+        (= p "/redir-protocol-relative-private") (ts/send-redirect ex 302 (str "//10.0.0.1:" @port-ref "/ok"))
+        (= p "/redir-empty-location") (ts/send-redirect ex 302 "")
+        (= p "/redir-whitespace-location") (ts/send-redirect ex 302 "   ")
+        (= p "/redir-trailing-dot") (ts/send-redirect ex 302 (str "http://example.:" @port-ref "/ok"))
+        (= p "/redir-double-dot") (ts/send-redirect ex 302 (str "http://foo..bar:" @port-ref "/ok"))
+        (= p "/redir-idn-trailing-dot") (ts/send-redirect ex 302 (str "http://bücher.example.:" @port-ref "/ok"))
         (= p "/r1") (ts/send-redirect ex 302 "/r2")
         (= p "/r2") (ts/send-redirect ex 302 "/ok")
         (= p "/loop") (ts/send-redirect ex 302 "/loop")
@@ -65,6 +114,14 @@
                  (catch InterruptedException _ nil))
             (try (ts/send-response ex 200 "late")
                  (catch Exception _ nil)))
+        (= p "/trickle-body") (send-trickle-response ex 30 100)
+        (= p "/drip-body") (send-trickle-response ex 100 50)
+        (= p "/binary") (ts/send-response ex 200 binary-bytes)
+        (= p "/binary-big") (ts/send-response ex 200 (byte-array (map unchecked-byte (range 200 250))))
+        (= p "/typed-html") (send-typed-response ex 200 "Text/HTML; charset=UTF-8" "html-body")
+        (= p "/typed-json") (send-typed-response ex 200 "application/json" "{\"ok\":true}")
+        (= p "/typed-png") (send-typed-response ex 200 "image/png" "png-body")
+        (= p "/untyped") (send-typed-response ex 200 nil "no-type")
         :else (ts/send-response ex 404 "not found")))))
 
 (defn- start-fixture []
@@ -106,6 +163,27 @@
 
 (defn- url [host path]
   (str "http://" host ":" @port-atom path))
+
+(defn- pool-leased-zero?
+  "Poll the connection pool for up to 5 seconds until no connection is leased."
+  [client]
+  (let [^PoolingHttpClientConnectionManager cm (:conn-manager client)
+        deadline (+ (System/nanoTime) 5000000000)]
+    (loop []
+      (let [leased (.getLeased (.getTotalStats cm))]
+        (cond
+          (zero? leased) true
+          (> (System/nanoTime) deadline) false
+          :else (do (Thread/sleep 20) (recur)))))))
+
+(defn- daemon-tf [prefix]
+  (let [counter (atom 0)]
+    (reify ThreadFactory
+      (newThread [_ r]
+        (let [^Thread t (Thread. ^Runnable r)]
+          (.setName t (str prefix (swap! counter inc)))
+          (.setDaemon t true)
+          t)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Happy path and redirects
@@ -218,6 +296,848 @@
                     (> (System/nanoTime) deadline)
                     (is (zero? leased) (str "connections still leased after 5s: " leased))
                     :else (do (Thread/sleep 20) (recur))))))))))))
+
+(deftest body-timeout-trickle-test
+  (testing "client :body-timeout-ms aborts a trickling body with :ssrf/timeout"
+    (with-client (assoc (base-opts)
+                        :hop-timeout-ms 3000
+                        :budget-ms 6000
+                        :body-timeout-ms 300)
+      (fn [c]
+        (let [started (System/nanoTime)
+              r (ssrf/request c (url "a.test" "/trickle-body"))
+              elapsed-ms (/ (- (System/nanoTime) started) 1e6)]
+          (is (false? (:ok? r)) (pr-str r))
+          (is (= :ssrf/timeout (get-in r [:error :code])) (pr-str r))
+          (is (= 1 (get-in r [:error :hop])) (pr-str r))
+          (is (= (url "a.test" "/trickle-body") (get-in r [:error :url])) (pr-str r))
+          (is (= "a.test" (get-in r [:error :host])) (pr-str r))
+          (is (string? (get-in r [:error :message])) (pr-str r))
+          (is (= 1 (count (:hops r))) (pr-str r))
+          (is (= (url "a.test" "/trickle-body") (:final-url r)) (pr-str r))
+          (is (< elapsed-ms 2500)
+              (str "body timeout should fire well before the 3s response completes, took "
+                   elapsed-ms "ms"))
+          (is (pool-leased-zero? c) "aborted connection must not remain leased")
+          (testing "a follow-up request succeeds after the aborted body"
+            (let [r2 (ssrf/request c (url "a.test" "/ok") {:body-timeout-ms 1000})]
+              (is (true? (:ok? r2)) (pr-str r2))
+              (is (= "hello" (:body r2)))))))))
+
+  (testing "per-call :body-timeout-ms overrides a longer client default"
+    (with-client (assoc (base-opts)
+                        :hop-timeout-ms 3000
+                        :budget-ms 6000
+                        :body-timeout-ms 5000)
+      (fn [c]
+        (let [started (System/nanoTime)
+              r (ssrf/request c (url "a.test" "/trickle-body") {:body-timeout-ms 300})
+              elapsed-ms (/ (- (System/nanoTime) started) 1e6)]
+          (is (false? (:ok? r)) (pr-str r))
+          (is (= :ssrf/timeout (get-in r [:error :code])) (pr-str r))
+          (is (< elapsed-ms 2500))))))
+
+  (testing ":budget-ms outer ceiling wins when shorter than :body-timeout-ms"
+    (with-client (assoc (base-opts)
+                        :hop-timeout-ms 5000
+                        :budget-ms 5000
+                        :body-timeout-ms 5000)
+      (fn [c]
+        (let [r (ssrf/request c (url "a.test" "/trickle-body") {:budget-ms 250})]
+          (is (false? (:ok? r)) (pr-str r))
+          (is (= :ssrf/budget-exhausted (get-in r [:error :code])) (pr-str r)))))))
+
+(deftest min-body-bytes-per-sec-test
+  (testing "slow body drip below the per-call throughput floor aborts with :ssrf/timeout"
+    (with-client (assoc (base-opts) :hop-timeout-ms 3000 :budget-ms 6000)
+      (fn [c]
+        (let [started (System/nanoTime)
+              r (ssrf/request c (url "a.test" "/drip-body") {:min-body-bytes-per-sec 100})
+              elapsed-ms (/ (- (System/nanoTime) started) 1e6)]
+          (is (false? (:ok? r)) (pr-str r))
+          (is (= :ssrf/timeout (get-in r [:error :code])) (pr-str r))
+          (is (= 1 (get-in r [:error :hop])) (pr-str r))
+          (is (= (url "a.test" "/drip-body") (get-in r [:error :url])) (pr-str r))
+          (is (string? (get-in r [:error :message])) (pr-str r))
+          (is (= 1 (count (:hops r))) (pr-str r))
+          (is (< elapsed-ms 2500)
+              (str "throughput floor should abort promptly after the grace period, took "
+                   elapsed-ms "ms"))
+          (is (pool-leased-zero? c) "aborted connection must not remain leased")
+          (testing "a follow-up request succeeds after the aborted body"
+            (let [r2 (ssrf/request c (url "a.test" "/ok"))]
+              (is (true? (:ok? r2)) (pr-str r2))
+              (is (= "hello" (:body r2)))))))))
+
+  (testing "client :min-body-bytes-per-sec applies when no per-call override is supplied"
+    (with-client (assoc (base-opts)
+                        :hop-timeout-ms 3000
+                        :budget-ms 6000
+                        :min-body-bytes-per-sec 100)
+      (fn [c]
+        (let [r (ssrf/request c (url "a.test" "/drip-body"))]
+          (is (false? (:ok? r)) (pr-str r))
+          (is (= :ssrf/timeout (get-in r [:error :code])) (pr-str r)))))))
+
+(deftest body-protection-fast-response-test
+  (with-client (assoc (base-opts)
+                      :hop-timeout-ms 3000
+                      :budget-ms 6000
+                      :body-timeout-ms 1000
+                      :min-body-bytes-per-sec 100)
+    (fn [c]
+      (testing "normal fast/small response is not rejected"
+        (let [r (ssrf/request c (url "a.test" "/ok"))]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (= 200 (:status r)))
+          (is (= "hello" (:body r)))
+          (is (false? (:truncated? r)))))
+
+      (testing "max-response-bytes truncation still works with body protections enabled"
+        (let [r (ssrf/request c (url "a.test" "/big") {:max-response-bytes 100})]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (true? (:truncated? r)))
+          (is (= 100 (count (:body r))))))
+
+      (testing "HEAD and resolve-redirects remain bodyless with protections enabled"
+        (let [rh (ssrf/request c (url "a.test" "/ok") {:method :head})]
+          (is (true? (:ok? rh)) (pr-str rh))
+          (is (= "" (:body rh))))
+        (let [rr (ssrf/resolve-redirects c (url "a.test" "/r1"))]
+          (is (true? (:ok? rr)) (pr-str rr))
+          (is (not (contains? rr :body))))))))
+
+(deftest bytes-body-representation-test
+  (testing "default :as :string keeps UTF-8 string behavior"
+    (with-client (base-opts)
+      (fn [c]
+        (let [r (ssrf/request c (url "a.test" "/ok"))]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (string? (:body r)))
+          (is (= "hello" (:body r)))))))
+
+  (testing "client :as :bytes returns raw byte[] including non-UTF-8 bytes"
+    (with-client (assoc (base-opts) :as :bytes)
+      (fn [c]
+        (let [r (ssrf/request c (url "a.test" "/binary"))]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (bytes? (:body r)) (str "expected byte[] got " (class (:body r))))
+          (is (java.util.Arrays/equals binary-bytes (:body r)))
+          (is (false? (:truncated? r)))
+          (is (false? (get-in r [:hops 0 :truncated?])))))))
+
+  (testing ":as :bytes respects :max-response-bytes truncation flags"
+    (with-client (assoc (base-opts) :as :bytes :max-response-bytes 10)
+      (fn [c]
+        (let [r (ssrf/request c (url "a.test" "/binary-big"))]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (bytes? (:body r)))
+          (is (= 10 (count (:body r))))
+          (is (java.util.Arrays/equals (byte-array (map unchecked-byte (range 200 210)))
+                                       (:body r)))
+          (is (true? (:truncated? r)))
+          (is (true? (get-in r [:hops 0 :truncated?])))))))
+
+  (testing "per-call :as overrides client default in both directions"
+    (with-client (assoc (base-opts) :as :bytes)
+      (fn [c]
+        (let [r (ssrf/request c (url "a.test" "/ok") {:as :string})]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (string? (:body r)))
+          (is (= "hello" (:body r))))))
+    (with-client (base-opts)
+      (fn [c]
+        (let [r (ssrf/request c (url "a.test" "/binary") {:as :bytes})]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (bytes? (:body r)))
+          (is (java.util.Arrays/equals binary-bytes (:body r))))))))
+
+(deftest content-types-allowlist-test
+  (testing "matching media types are case-insensitive and ignore parameters"
+    (with-client (assoc (base-opts) :content-types #{"text/html" "APPLICATION/JSON"})
+      (fn [c]
+        (let [r1 (ssrf/request c (url "a.test" "/typed-html"))]
+          (is (true? (:ok? r1)) (pr-str r1))
+          (is (= "html-body" (:body r1))))
+        (let [r2 (ssrf/request c (url "a.test" "/typed-json"))]
+          (is (true? (:ok? r2)) (pr-str r2))
+          (is (= "{\"ok\":true}" (:body r2)))))))
+
+  (testing "vector allowlist entries with mixed case and parameters are normalized"
+    (with-client (assoc (base-opts) :content-types ["Text/HTML; charset=utf-8" " image/png "])
+      (fn [c]
+        (doseq [[path expected] [["/typed-html" "html-body"]
+                                 ["/typed-png" "png-body"]]]
+          (let [r (ssrf/request c (url "a.test" path))]
+            (is (true? (:ok? r)) (pr-str [path r]))
+            (is (= expected (:body r)))
+            (is (false? (:truncated? r))))))))
+
+  (testing "disallowed content type is rejected fail-closed without leaking connections"
+    (with-client (assoc (base-opts) :content-types #{"application/json"})
+      (fn [c]
+        (let [r (ssrf/request c (url "a.test" "/typed-html"))]
+          (is (false? (:ok? r)) (pr-str r))
+          (is (= :ssrf/content-type-not-allowed (get-in r [:error :code])) (pr-str r))
+          (is (= 1 (get-in r [:error :hop])) (pr-str r))
+          (is (= (url "a.test" "/typed-html") (get-in r [:error :url])) (pr-str r))
+          (is (= "a.test" (get-in r [:error :host])) (pr-str r))
+          (is (string? (get-in r [:error :message])) (pr-str r))
+          (is (= 1 (count (:hops r))) (pr-str r))
+          (is (= (url "a.test" "/typed-html") (:final-url r)) (pr-str r))
+          (is (pool-leased-zero? c) "rejected response must not leak its connection")
+          (testing "follow-up request succeeds after rejection"
+            (let [r2 (ssrf/request c (url "a.test" "/typed-json"))]
+              (is (true? (:ok? r2)) (pr-str r2))
+              (is (= "{\"ok\":true}" (:body r2)))))))))
+
+  (testing "missing Content-Type is rejected when allowlist configured"
+    (with-client (assoc (base-opts) :content-types #{"text/html"})
+      (fn [c]
+        (let [r (ssrf/request c (url "a.test" "/untyped"))]
+          (is (false? (:ok? r)) (pr-str r))
+          (is (= :ssrf/content-type-not-allowed (get-in r [:error :code])) (pr-str r))
+          (is (nil? (get-in r [:error :content-type])))
+          (is (pool-leased-zero? c) "rejected response must not leak its connection")))))
+
+  (testing "per-call :content-types overrides the client allowlist"
+    (with-client (assoc (base-opts) :content-types #{"application/json"})
+      (fn [c]
+        (let [allowed (ssrf/request c (url "a.test" "/typed-html")
+                                    {:content-types #{"text/html"}})]
+          (is (true? (:ok? allowed)) (pr-str allowed))
+          (is (= "html-body" (:body allowed))))
+        (let [rejected (ssrf/request c (url "a.test" "/typed-json")
+                                     {:content-types #{"text/html"}})]
+          (is (false? (:ok? rejected)) (pr-str rejected))
+          (is (= :ssrf/content-type-not-allowed
+                 (get-in rejected [:error :code])) (pr-str rejected))))))
+
+  (testing "HEAD and resolve-redirects are unaffected by :content-types"
+    (with-client (assoc (base-opts) :content-types #{"application/json"})
+      (fn [c]
+        (let [rh (ssrf/request c (url "a.test" "/typed-html") {:method :head})]
+          (is (true? (:ok? rh)) (pr-str rh))
+          (is (= "" (:body rh))))
+        (let [rr (ssrf/resolve-redirects c (url "a.test" "/typed-html"))]
+          (is (true? (:ok? rr)) (pr-str rr))
+          (is (not (contains? rr :body))))))))
+
+(deftest custom-executor-service-test
+  (let [^ExecutorService es (Executors/newFixedThreadPool 1 (daemon-tf "caller-executor-"))
+        resolver-threads (atom [])
+        res-fn (fn [_host]
+                 (swap! resolver-threads conj (.getName (Thread/currentThread)))
+                 [(InetAddress/getByName "127.0.0.1")])
+        c (ssrf/make-client {:allow-loopback? true
+                             :resolver res-fn
+                             :executor es
+                             :hop-timeout-ms 1000
+                             :budget-ms 4000})]
+    (try
+      (is (identical? es (:executor c)))
+      (is (false? (:owns-executor? c)))
+      (let [r (ssrf/request c (url "a.test" "/ok"))]
+        (is (true? (:ok? r)) (pr-str r))
+        (is (= "hello" (:body r)))
+        (is (seq @resolver-threads))
+        (is (every? #(str/starts-with? % "caller-executor-") @resolver-threads)))
+      (is (false? (.isShutdown es)))
+      (is (true? (ssrf/close! c)))
+      (is (false? (.isShutdown es)) "close! must not shut down a caller-owned ExecutorService")
+      (is (true? (ssrf/close! c)))
+      (finally
+        (.shutdownNow es)))))
+
+(deftest custom-plain-executor-test
+  (let [^ExecutorService delegate (Executors/newSingleThreadExecutor (daemon-tf "plain-executor-"))
+        calls (atom 0)
+        executor (reify Executor
+                   (execute [_ task]
+                     (swap! calls inc)
+                     (.execute ^Executor delegate task)))
+        c (ssrf/make-client {:allow-loopback? true
+                             :resolver resolver
+                             :executor executor
+                             :hop-timeout-ms 1000
+                             :budget-ms 4000})]
+    (try
+      (is (identical? executor (:executor c)))
+      (is (false? (:owns-executor? c)))
+      (let [r (ssrf/request c (url "a.test" "/ok"))]
+        (is (true? (:ok? r)) (pr-str r))
+        (is (= "hello" (:body r)))
+        (is (pos? @calls)))
+      (ssrf/close! c)
+      (is (false? (.isShutdown delegate)) "close! must not shut down a caller-owned Executor")
+      (finally
+        (.shutdownNow delegate)))))
+
+(deftest default-executor-lifecycle-test
+  (let [c (ssrf/make-client (base-opts))
+        ^ExecutorService ex (:executor c)]
+    (try
+      (is (instance? ExecutorService ex))
+      (is (true? (:owns-executor? c)))
+      (is (false? (.isShutdown ex)))
+      (let [r (ssrf/request c (url "a.test" "/ok"))]
+        (is (true? (:ok? r)) (pr-str r))
+        (is (= "hello" (:body r))))
+      (is (false? (.isShutdown ex)))
+      (is (true? (ssrf/close! c)))
+      (is (true? (.isShutdown ex)))
+      (is (true? (ssrf/close! c)))
+      (is (true? (.isShutdown ex)))
+      (finally
+        (ssrf/close! c)))))
+
+(deftest fallback-executor-test
+  (let [make-fallback @#'client/new-fallback-executor
+        ^ExecutorService ex (make-fallback)]
+    (try
+      (is (instance? ThreadPoolExecutor ex))
+      (let [^FutureTask task (FutureTask. ^Callable
+                                          (fn []
+                                            [(.getName (Thread/currentThread))
+                                             (.isDaemon (Thread/currentThread))]))]
+        (.execute ex task)
+        (let [[thread-name daemon?] (.get task 5 TimeUnit/SECONDS)]
+          (is (str/starts-with? thread-name "clj-egress-worker-"))
+          (is (true? daemon?))))
+      (let [c (ssrf/make-client (assoc (base-opts) :executor ex))]
+        (try
+          (let [r (ssrf/request c (url "a.test" "/ok"))]
+            (is (true? (:ok? r)) (pr-str r))
+            (is (= "hello" (:body r))))
+          (finally
+            (ssrf/close! c))))
+      (is (false? (.isShutdown ex)))
+      (finally
+        (.shutdownNow ex)
+        (is (true? (.isShutdown ex)))))))
+
+(deftest executor-budget-cancellation-test
+  (let [^ExecutorService es (Executors/newFixedThreadPool 2 (daemon-tf "budget-executor-"))
+        c (ssrf/make-client (assoc (base-opts)
+                                   :executor es
+                                   :hop-timeout-ms 3000
+                                   :budget-ms 300))]
+    (try
+      (let [started (System/nanoTime)
+            r (ssrf/request c (url "a.test" "/very-slow"))
+            elapsed-ms (/ (- (System/nanoTime) started) 1e6)]
+        (is (false? (:ok? r)) (pr-str r))
+        (is (= :ssrf/budget-exhausted (get-in r [:error :code])) (pr-str r))
+        (is (< elapsed-ms 3000)
+            (str "budget should fire before the slow fixture, took " elapsed-ms "ms"))
+        (is (pool-leased-zero? c))
+        (let [r2 (ssrf/request c (url "a.test" "/ok") {:budget-ms 2000})]
+          (is (true? (:ok? r2)) (pr-str r2))
+          (is (= "hello" (:body r2)))))
+      (is (false? (.isShutdown es)))
+      (ssrf/close! c)
+      (is (false? (.isShutdown es)))
+      (finally
+        (.shutdownNow es)))))
+
+(deftest invalid-executor-validation-test
+  (testing "make-client rejects non-Executor :executor values"
+    (doseq [bad [42 "executor" :executor {} (fn [_]) (atom nil)]]
+      (let [e (try
+                (ssrf/make-client {:executor bad})
+                nil
+                (catch clojure.lang.ExceptionInfo ex ex))]
+        (is (instance? clojure.lang.ExceptionInfo e) (pr-str bad))
+        (is (= :ssrf/invalid-option (:code (ex-data e))) (pr-str bad)))))
+
+  (testing "per-call :executor is rejected as an instance-level option"
+    (with-client (base-opts)
+      (fn [c]
+        (let [r (ssrf/request c (url "a.test" "/ok")
+                              {:executor (reify Executor
+                                           (execute [_ task] (.run ^Runnable task)))})]
+          (is (false? (:ok? r)) (pr-str r))
+          (is (= :ssrf/invalid-option (get-in r [:error :code])) (pr-str r)))))))
+
+(deftest idn-host-normalization-test
+  (let [port @port-atom
+        unicode-host-url (fn [path]
+                           (str "http://bücher.example:" port path))
+        seen (atom [])
+        res-fn (fn [host]
+                 (swap! seen conj host)
+                 [(InetAddress/getByName "127.0.0.1")])]
+    (testing "default rejects Unicode/IDN hosts"
+      (with-client (base-opts)
+        (fn [c]
+          (doseq [u ["http://bücher.example/" "http://例え.テスト/" "http://münchen.de/ok"]]
+            (let [r (ssrf/request c u)]
+              (is (false? (:ok? r)) (pr-str [u r]))
+              (is (= :ssrf/invalid-url (get-in r [:error :code]))
+                  (pr-str [u r])))))))
+
+    (testing "with :idn? true the Unicode host is normalized before DNS, Host and metadata"
+      (reset! seen [])
+      (with-client (assoc (base-opts) :resolver res-fn :idn? true)
+        (fn [c]
+          (let [r (ssrf/request c (unicode-host-url "/echo-host"))]
+            (is (true? (:ok? r)) (pr-str r))
+            (is (= ["xn--bcher-kva.example"] @seen))
+            (is (= (str "host=xn--bcher-kva.example:" port) (:body r)))
+            (is (= (str "http://xn--bcher-kva.example:" port "/echo-host")
+                   (:final-url r)))
+            (is (= (str "http://xn--bcher-kva.example:" port "/echo-host")
+                   (get-in r [:hops 0 :url])))))))
+
+    (testing "IDN-normalized host still enforces DNS pinning blocklist"
+      (doseq [addr ["127.0.0.1" "10.0.0.1" "169.254.169.254"]]
+        (let [seen-addr (atom [])
+              res-fn-addr (fn [host]
+                            (swap! seen-addr conj host)
+                            [(InetAddress/getByName addr)])
+              c (ssrf/make-client {:resolver res-fn-addr
+                                   :idn? true
+                                   :hop-timeout-ms 1000
+                                   :budget-ms 4000})]
+          (try
+            (let [r (ssrf/request c (unicode-host-url "/ok"))]
+              (is (false? (:ok? r)) (pr-str [addr r]))
+              (is (= :ssrf/blocked-ip (get-in r [:error :code])) (pr-str [addr r]))
+              (is (= ["xn--bcher-kva.example"] @seen-addr) (pr-str [addr @seen-addr])))
+            (finally
+              (ssrf/close! c))))))
+
+    (testing "malformed or disallowed IDN labels fail closed without throwing"
+      (with-client (assoc (base-opts) :idn? true)
+        (fn [c]
+          (doseq [u ["http://💩.example/"
+                     "http://exa mple.example/"
+                     "http://foo_bar.example/"
+                     "http://a..b/"
+                     "http://xn--/"
+                     "http://-bad.example/"
+                     "http://bücher..example/"
+                     "http://例え..テスト/"
+                     "http://.example/"]]
+            (let [r (ssrf/request c u)]
+              (is (false? (:ok? r)) (pr-str [u r]))
+              (is (contains? #{:ssrf/invalid-url :ssrf/invalid-host}
+                             (get-in r [:error :code]))
+                  (pr-str [u r])))))))
+
+    (testing "per-call :idn? and :allow-idn? overrides work"
+      (let [u (unicode-host-url "/ok")]
+        (with-client (assoc (base-opts) :resolver res-fn)
+          (fn [c]
+            (is (false? (:ok? (ssrf/request c u))))
+            (let [r1 (ssrf/request c u {:idn? true})]
+              (is (true? (:ok? r1)) (pr-str r1))
+              (is (= "hello" (:body r1))))
+            (let [r2 (ssrf/request c u {:allow-idn? true})]
+              (is (true? (:ok? r2)) (pr-str r2))
+              (is (= "hello" (:body r2))))))
+        (with-client (assoc (base-opts) :resolver res-fn :idn? true)
+          (fn [c]
+            (let [r1 (ssrf/request c u {:idn? false})]
+              (is (false? (:ok? r1)) (pr-str r1))
+              (is (= :ssrf/invalid-url (get-in r1 [:error :code])) (pr-str r1)))
+            (let [r2 (ssrf/request c u {:allow-idn? false})]
+              (is (false? (:ok? r2)) (pr-str r2))
+              (is (= :ssrf/invalid-url (get-in r2 [:error :code])) (pr-str r2)))))))))
+
+(deftest idn-redirect-normalization-test
+  (let [base (:url (qurl/parse-url (str "http://a.test:" @port-atom "/start")))]
+    (testing "Unicode redirect Location hosts normalize to punycode"
+      (doseq [loc [(str "http://bücher.example:" @port-atom "/echo-host")
+                   (str "//bücher.example:" @port-atom "/echo-host")]]
+        (let [r (@#'client/resolve-location-with-idn base loc true)]
+          (is (true? (:ok? r)) (pr-str [loc r]))
+          (is (= "xn--bcher-kva.example" (get-in r [:url :host]))
+              (pr-str [loc r]))
+          (is (= (str "http://xn--bcher-kva.example:" @port-atom "/echo-host")
+                 (get-in r [:url :href])) (pr-str [loc r])))))
+    (testing "Unicode redirect Location hosts remain rejected when IDN is disabled"
+      (let [r (@#'client/resolve-location-with-idn base "http://bücher.example/x" false)]
+        (is (false? (:ok? r)) (pr-str r))
+        (is (= :ssrf/bad-redirect (get-in r [:error :code])) (pr-str r))))))
+
+(deftest idn-dot-and-separator-edge-cases-test
+  (let [port @port-atom
+        res-fn (fn [_] [(InetAddress/getByName "127.0.0.1")])]
+    (testing "IDN mode rejects dot/separator edge cases in initial URLs"
+      (with-client (assoc (base-opts) :idn? true :resolver res-fn)
+        (fn [c]
+          (doseq [u ["http://.example/"
+                     "http://example./"
+                     "http://example..com/"
+                     "http://foo..bar/"
+                     "http://bücher.example./"
+                     "http://.bücher.example/"
+                     "http://bücher。example/"
+                     "http://bücher．example/"
+                     "http://bücher｡example/"
+                     "http://foo..bücher.example/"]]
+            (let [r (ssrf/request c u)]
+              (is (false? (:ok? r)) (pr-str [u r]))
+              (is (= :ssrf/invalid-host (get-in r [:error :code]))
+                  (pr-str [u r])))))))
+
+    (testing "non-IDN mode rejects ASCII dot edge cases and raw Unicode as before"
+      (with-client (base-opts)
+        (fn [c]
+          (doseq [u ["http://.example/"
+                     "http://example./"
+                     "http://example..com/"
+                     "http://foo..bar/"
+                     "http://127.0.0.1./"]]
+            (let [r (ssrf/request c u)]
+              (is (false? (:ok? r)) (pr-str [u r]))
+              (is (= :ssrf/invalid-host (get-in r [:error :code]))
+                  (pr-str [u r]))))
+          (doseq [u ["http://bücher。example/"
+                     "http://bücher．example/"
+                     "http://bücher｡example/"]]
+            (let [r (ssrf/request c u)]
+              (is (false? (:ok? r)) (pr-str [u r]))
+              (is (= :ssrf/invalid-url (get-in r [:error :code]))
+                  (pr-str [u r])))))))
+
+    (testing "malformed redirect Locations reject cleanly without throwing"
+      (with-client (assoc (base-opts) :idn? true :resolver res-fn)
+        (fn [c]
+          (doseq [path ["/redir-trailing-dot"
+                        "/redir-double-dot"
+                        "/redir-idn-trailing-dot"]]
+            (let [r (ssrf/request c (url "a.test" path))]
+              (is (false? (:ok? r)) (pr-str [path r]))
+              (is (= :ssrf/invalid-host (get-in r [:error :code]))
+                  (pr-str [path r]))
+              (is (= 1 (count (:hops r))) (pr-str [path r]))))))
+      (let [base (:url (qurl/parse-url (str "http://a.test:" port "/start")))]
+        (doseq [loc ["http://.example/"
+                     "http://foo..bar/"
+                     "http://example./"
+                     "http://bücher.example./"
+                     "http://bücher。example/"
+                     "http://bücher．example/"
+                     "http://bücher｡example/"]]
+          (let [r (@#'client/resolve-location-with-idn base loc true)]
+            (is (false? (:ok? r)) (pr-str [loc r]))
+            (is (= :ssrf/invalid-host (get-in r [:error :code]))
+                (pr-str [loc r]))))))))
+
+(deftest idn-origin-comparison-redirect-test
+  (let [port @port-atom
+        resolver-calls (atom [])
+        res-fn (fn [host]
+                 (swap! resolver-calls conj host)
+                 [(InetAddress/getByName "127.0.0.1")])
+        opts (assoc (base-opts)
+                    :resolver res-fn
+                    :idn? true
+                    :headers {"Authorization" "Bearer secret"
+                              "Cookie" "session=secret"})]
+    (testing "Unicode to punycode redirect is same-origin and preserves sensitive headers"
+      (reset! resolver-calls [])
+      (with-client opts
+        (fn [c]
+          (let [r (ssrf/request c (str "http://bücher.example:" port "/idn-redir-to-punycode"))]
+            (is (true? (:ok? r)) (pr-str r))
+            (is (= "auth=Bearer secret" (:body r)))
+            (is (= (str "http://xn--bcher-kva.example:" port "/echo-auth")
+                   (:final-url r)))
+            (is (= 2 (count (:hops r))))
+            (is (= (str "http://xn--bcher-kva.example:" port "/idn-redir-to-punycode")
+                   (get-in r [:hops 0 :url])))
+            (is (= ["xn--bcher-kva.example"] (distinct @resolver-calls)))))))
+
+    (testing "punycode to Unicode redirect is same-origin and preserves sensitive headers"
+      (reset! resolver-calls [])
+      (with-client opts
+        (fn [c]
+          (let [r (ssrf/request c (str "http://xn--bcher-kva.example:" port "/idn-redir-to-unicode"))]
+            (is (true? (:ok? r)) (pr-str r))
+            (is (= "auth=Bearer secret" (:body r)))
+            (is (= (str "http://xn--bcher-kva.example:" port "/echo-auth")
+                   (:final-url r)))
+            (is (= ["xn--bcher-kva.example"] (distinct @resolver-calls)))))))
+
+    (testing "mixed-case Unicode/punycode equivalents compare as same origin"
+      (reset! resolver-calls [])
+      (with-client opts
+        (fn [c]
+          (let [r (ssrf/request c (str "http://BÜCHER.EXAMPLE:" port "/idn-redir-to-punycode"))]
+            (is (true? (:ok? r)) (pr-str r))
+            (is (= "auth=Bearer secret" (:body r)))
+            (is (= (str "http://xn--bcher-kva.example:" port "/echo-auth")
+                   (:final-url r)))))))
+
+    (testing "cross-origin IDN redirect strips sensitive headers"
+      (reset! resolver-calls [])
+      (with-client opts
+        (fn [c]
+          (let [r (ssrf/request c (str "http://bücher.example:" port "/idn-redir-cross"))]
+            (is (true? (:ok? r)) (pr-str r))
+            (is (= "auth=none" (:body r)))
+            (is (= (str "http://xn--mnchen-3ya.example:" port "/echo-auth")
+                   (:final-url r)))))))))
+
+(deftest host-policy-hooks-test
+  (let [port @port-atom
+        res-fn (fn [_] [(InetAddress/getByName "127.0.0.1")])
+        base (assoc (base-opts) :resolver res-fn)]
+    (testing "allowed-hosts matches exact and subdomain suffixes"
+      (with-client (assoc base :allowed-hosts #{"a.test"})
+        (fn [c]
+          (let [r1 (ssrf/request c (url "a.test" "/ok"))]
+            (is (true? (:ok? r1)) (pr-str r1))
+            (is (= "hello" (:body r1))))
+          (let [r2 (ssrf/request c (str "http://sub.a.test:" port "/ok"))]
+            (is (true? (:ok? r2)) (pr-str r2))
+            (is (= "hello" (:body r2))))
+          (let [r3 (ssrf/request c (str "http://nota.test:" port "/ok"))]
+            (is (false? (:ok? r3)) (pr-str r3))
+            (is (= :ssrf/blocked-host (get-in r3 [:error :code])) (pr-str r3))
+            (is (= 1 (get-in r3 [:error :hop])) (pr-str r3))
+            (is (= "nota.test" (get-in r3 [:error :host])) (pr-str r3))
+            (is (= 1 (count (:hops r3))) (pr-str r3))
+            (is (true? (get-in r3 [:hops 0 :blocked])))))))
+
+    (testing "blocked-hosts matches exact and suffix and wins over allowed-hosts"
+      (with-client (assoc base
+                          :allowed-hosts #{"example.test"}
+                          :blocked-hosts #{"blocked.example.test"})
+        (fn [c]
+          (let [r1 (ssrf/request c (str "http://sub.blocked.example.test:" port "/ok"))]
+            (is (false? (:ok? r1)) (pr-str r1))
+            (is (= :ssrf/blocked-host (get-in r1 [:error :code])) (pr-str r1)))
+          (let [r2 (ssrf/request c (str "http://example.test:" port "/ok"))]
+            (is (true? (:ok? r2)) (pr-str r2))))))
+
+    (testing "host policy entries normalize IDN Unicode to punycode"
+      (with-client (assoc base :allowed-hosts #{"bücher.example"})
+        (fn [c]
+          (let [r (ssrf/request c (str "http://xn--bcher-kva.example:" port "/ok"))]
+            (is (true? (:ok? r)) (pr-str r)))))
+      (with-client (assoc base :blocked-hosts #{"bücher.example"})
+        (fn [c]
+          (let [r (ssrf/request c (str "http://bücher.example:" port "/ok") {:idn? true})]
+            (is (false? (:ok? r)) (pr-str r))
+            (is (= :ssrf/blocked-host (get-in r [:error :code])) (pr-str r))))))
+
+    (testing "host policy is re-checked on redirect targets"
+      (with-client (assoc base
+                          :allowed-hosts #{"a.test"}
+                          :headers {"Authorization" "Bearer secret"})
+        (fn [c]
+          (let [r (ssrf/request c (url "a.test" "/redir-cross"))]
+            (is (false? (:ok? r)) (pr-str r))
+            (is (= :ssrf/blocked-host (get-in r [:error :code])) (pr-str r))
+            (is (= "b.test" (get-in r [:error :host])) (pr-str r))))))))
+
+(deftest cidr-policy-hooks-test
+  (let [port @port-atom
+        res-fn (fn [_] [(InetAddress/getByName "127.0.0.1")])]
+    (testing "allowed-cidrs can explicitly permit otherwise blocked loopback"
+      (let [c (ssrf/make-client {:resolver res-fn
+                                 :allow-loopback? false
+                                 :allowed-cidrs ["127.0.0.0/8"]
+                                 :hop-timeout-ms 1000
+                                 :budget-ms 4000})]
+        (try
+          (let [r (ssrf/request c (str "http://a.test:" port "/ok"))]
+            (is (true? (:ok? r)) (pr-str r))
+            (is (= "hello" (:body r))))
+          (finally
+            (ssrf/close! c)))))
+
+    (testing "non-empty allowed-cidrs restricts other addresses"
+      (with-client (assoc (base-opts) :resolver res-fn :allowed-cidrs ["192.0.2.10/32"])
+        (fn [c]
+          (let [r (ssrf/request c (str "http://a.test:" port "/ok"))]
+            (is (false? (:ok? r)) (pr-str r))
+            (is (= :ssrf/blocked-ip (get-in r [:error :code])) (pr-str r))))))
+
+    (testing "blocked-cidrs wins over allowlist and allow-loopback?"
+      (with-client (assoc (base-opts)
+                          :resolver res-fn
+                          :allowed-cidrs ["127.0.0.0/8"]
+                          :blocked-cidrs ["127.0.0.1/32"])
+        (fn [c]
+          (let [r (ssrf/request c (str "http://a.test:" port "/ok"))]
+            (is (false? (:ok? r)) (pr-str r))
+            (is (= :ssrf/blocked-ip (get-in r [:error :code])) (pr-str r))))))
+
+    (testing "blocked-cidrs rejects public IP literals before connecting"
+      (with-client (assoc (base-opts) :blocked-cidrs ["93.184.216.0/24"])
+        (fn [c]
+          (let [r (ssrf/request c (str "http://93.184.216.34:" port "/ok"))]
+            (is (false? (:ok? r)) (pr-str r))
+            (is (= :ssrf/blocked-ip (get-in r [:error :code])) (pr-str r))
+            (is (= 1 (count (:hops r))) (pr-str r))))))
+
+    (testing "CIDR policy is evaluated on redirect targets"
+      (with-client (assoc (base-opts)
+                          :resolver res-fn
+                          :allowed-cidrs ["127.0.0.0/8"]
+                          :blocked-cidrs ["10.0.0.0/8"])
+        (fn [c]
+          (let [r (ssrf/request c (url "a.test" "/redir-protocol-relative-private"))]
+            (is (false? (:ok? r)) (pr-str r))
+            (is (= :ssrf/blocked-ip (get-in r [:error :code])) (pr-str r))))))
+
+    (testing "allowed-cidrs explicitly permits transition mechanisms normally blocked"
+      (let [blocked? @#'client/address-blocked?
+            addr (InetAddress/getByName "2002:7f00:1::")
+            cidr (ip/parse-cidr "2002::/16")]
+        (is (true? (blocked? addr {})))
+        (is (false? (blocked? addr {:allowed-cidrs [cidr]})))
+        (is (true? (blocked? addr {:allowed-cidrs [cidr]
+                                   :blocked-cidrs [cidr]})))))))
+
+(deftest policy-hook-validation-test
+  (doseq [opts [{:allowed-hosts "a.test"}
+                {:allowed-hosts [""]}
+                {:allowed-hosts [123]}
+                {:allowed-hosts ["bad host"]}
+                {:blocked-hosts ["a..b"]}
+                {:allowed-cidrs "10.0.0.0/8"}
+                {:allowed-cidrs [""]}
+                {:allowed-cidrs ["999.1.1.1/24"]}
+                {:allowed-cidrs ["10.0.0.0/33"]}
+                {:blocked-cidrs ["2001:db8::/129"]}
+                {:blocked-cidrs ["2001:db8::%eth0/64"]}
+                {:allowed-hosts #{"a.test"} :allow-hosts #{"b.test"}}]]
+    (let [e (try
+              (ssrf/make-client opts)
+              nil
+              (catch clojure.lang.ExceptionInfo ex ex))]
+      (is (instance? clojure.lang.ExceptionInfo e) (pr-str opts))
+      (is (= :ssrf/invalid-option (:code (ex-data e))) (pr-str [opts (ex-data e)]))))
+
+  (with-client (base-opts)
+    (fn [c]
+      (doseq [opts [{:allowed-hosts #{"a.test"}}
+                    {:blocked-hosts #{"evil.test"}}
+                    {:allowed-cidrs ["127.0.0.1/32"]}
+                    {:blocked-cidrs ["10.0.0.0/8"]}
+                    {:allow-hosts #{"a.test"}}]]
+        (let [r (ssrf/request c (url "a.test" "/ok") opts)]
+          (is (false? (:ok? r)) (pr-str opts))
+          (is (= :ssrf/invalid-option (get-in r [:error :code]))
+              (pr-str [opts r])))))))
+
+(deftest redirect-location-edge-cases-test
+  (testing "empty and whitespace-only Location headers fail closed as bad-redirect"
+    (with-client (base-opts)
+      (fn [c]
+        (doseq [path ["/redir-empty-location" "/redir-whitespace-location"]]
+          (let [r (ssrf/request c (url "a.test" path))]
+            (is (false? (:ok? r)) (pr-str [path r]))
+            (is (= :ssrf/bad-redirect (get-in r [:error :code])) (pr-str [path r]))
+            (is (= 1 (get-in r [:error :hop])) (pr-str [path r])))))))
+
+  (testing "protocol-relative Location resolves and preserves or strips headers by origin"
+    (with-client (assoc (base-opts) :headers {"Authorization" "Bearer secret"})
+      (fn [c]
+        (let [r (ssrf/request c (url "a.test" "/redir-protocol-relative"))]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (= "auth=none" (:body r)))
+          (is (= (url "b.test" "/echo-auth") (:final-url r)))
+          (is (= 2 (count (:hops r))))
+          (is (= [302 200] (mapv :status (:hops r)))))
+        (let [r (ssrf/request c (url "a.test" "/redir-protocol-relative-same"))]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (= "auth=Bearer secret" (:body r)))
+          (is (= (url "a.test" "/echo-auth") (:final-url r))))
+        (let [r (ssrf/request c (url "a.test" "/redir-protocol-relative-private"))]
+          (is (false? (:ok? r)) (pr-str r))
+          (is (= :ssrf/blocked-ip (get-in r [:error :code])) (pr-str r))))))
+
+  (testing "protocol-relative Location runs through host policy"
+    (with-client (assoc (base-opts) :allowed-hosts #{"a.test"})
+      (fn [c]
+        (let [r (ssrf/request c (url "a.test" "/redir-protocol-relative"))]
+          (is (false? (:ok? r)) (pr-str r))
+          (is (= :ssrf/blocked-host (get-in r [:error :code])) (pr-str r))))))
+
+  (testing "redirect method transitions stay deterministic for all status codes"
+    (with-client (base-opts)
+      (fn [c]
+        (doseq [status [301 302 303 307 308]]
+          (let [rg (ssrf/request c (url "a.test" (str "/redir-status/" status)))]
+            (is (true? (:ok? rg)) (pr-str rg))
+            (is (= ["GET" "GET"] (mapv :method (:hops rg)))))
+          (let [rh (ssrf/request c (url "a.test" (str "/redir-status/" status)) {:method :head})]
+            (is (true? (:ok? rh)) (pr-str rh))
+            (is (= ["HEAD" "HEAD"] (mapv :method (:hops rh))))))))))
+
+(deftest idn-label-hardening-test
+  (let [port @port-atom
+        res-fn (fn [_] [(InetAddress/getByName "127.0.0.1")])
+        unicode-host-url (fn [host path]
+                           (str "http://" host ":" port path))]
+    (testing "IDN mode rejects leading/trailing hyphens and non-xn-- double hyphens"
+      (with-client (assoc (base-opts) :idn? true :resolver res-fn)
+        (fn [c]
+          (doseq [u ["http://-bücher.example/"
+                     "http://bücher-.example/"
+                     "http://-xn--bcher-kva.example/"
+                     "http://xn--bcher-kva-.example/"
+                     "http://ab--cd.example/"
+                     "http://ab--cd.bücher.example/"
+                     "http://xn--a.example/"
+                     "http://xn--0.example/"]]
+            (let [r (ssrf/request c u)]
+              (is (false? (:ok? r)) (pr-str [u r]))
+              (is (= :ssrf/invalid-host (get-in r [:error :code]))
+                  (pr-str [u r])))))))
+
+    (testing "default mode rejects ASCII hyphen/--/invalid-punycode hosts and raw Unicode"
+      (with-client (base-opts)
+        (fn [c]
+          (doseq [u ["http://-example.test/"
+                     "http://example-.test/"
+                     "http://-xn--bcher-kva.test/"
+                     "http://xn--bcher-kva-.test/"
+                     "http://ab--cd.example/"
+                     "http://xn--a.example/"]]
+            (let [r (ssrf/request c u)]
+              (is (false? (:ok? r)) (pr-str [u r]))
+              (is (= :ssrf/invalid-host (get-in r [:error :code]))
+                  (pr-str [u r]))))
+          (doseq [u ["http://-bücher.example/" "http://bücher-.example/"]]
+            (let [r (ssrf/request c u)]
+              (is (false? (:ok? r)) (pr-str [u r]))
+              (is (= :ssrf/invalid-url (get-in r [:error :code]))
+                  (pr-str [u r])))))))
+
+    (testing "valid IDN and punycode hosts continue to work"
+      (with-client (assoc (base-opts) :idn? true :resolver res-fn)
+        (fn [c]
+          (let [r1 (ssrf/request c (unicode-host-url "bücher.example" "/ok"))]
+            (is (true? (:ok? r1)) (pr-str r1))
+            (is (= "hello" (:body r1))))
+          (let [r2 (ssrf/request c (unicode-host-url "xn--bcher-kva.example" "/ok"))]
+            (is (true? (:ok? r2)) (pr-str r2))
+            (is (= "hello" (:body r2))))))
+      (with-client (assoc (base-opts) :resolver res-fn)
+        (fn [c]
+          (let [r (ssrf/request c (unicode-host-url "xn--bcher-kva.example" "/ok"))]
+            (is (true? (:ok? r)) (pr-str r))
+            (is (= "hello" (:body r)))))))
+
+    (testing "malformed hyphen/punycode redirect Locations fail closed"
+      (let [base (:url (qurl/parse-url (str "http://a.test:" port "/start")))]
+        (doseq [loc ["http://-bücher.example/"
+                     "http://bücher-.example/"
+                     "http://-xn--bcher-kva.example/"
+                     "http://ab--cd.example/"
+                     "http://xn--a.example/"]]
+          (let [r (@#'client/resolve-location-with-idn base loc true)]
+            (is (false? (:ok? r)) (pr-str [loc r]))
+            (is (= :ssrf/invalid-host (get-in r [:error :code]))
+                (pr-str [loc r]))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Validation / redirect refusal
@@ -365,6 +1285,17 @@
       (testing "malformed option types/values return :ssrf/invalid-option"
         (doseq [opts [{:budget-ms "100"} {:budget-ms 0} {:budget-ms -1}
                       {:hop-timeout-ms 0} {:hop-timeout-ms "x"}
+                      {:body-timeout-ms 0} {:body-timeout-ms "x"}
+                      {:min-body-bytes-per-sec 0} {:min-body-bytes-per-sec -1}
+                      {:min-body-bytes-per-sec "x"}
+                      {:as :json} {:as "bytes"} {:as nil}
+                      {:content-types #{}} {:content-types [""]}
+                      {:content-types ["   "]} {:content-types [123]}
+                      {:content-types "text/html"}
+                      {:content-types {:text/html true}}
+                      {:idn? "yes"} {:idn? 1}
+                      {:allow-idn? "yes"}
+                      {:idn? true :allow-idn? false}
                       {:max-redirects -1} {:max-redirects "x"}
                       {:max-response-bytes -1} {:max-response-bytes "x"}
                       {:follow-redirects? "yes"}
@@ -381,6 +1312,13 @@
                    {"X-Test" 123}
                    {1 "v"}
                    {"Bad Name" "x"}
+                   {"X-Test" "a\rb"}
+                   {"X-Test" "a\nb"}
+                   {"X-Test" "a\u0000b"}
+                   {"X-Test" "a\u0001b"}
+                   {"X-Test" "a\u001fb"}
+                   {"X-Test" "a\u007fb"}
+                   {"X-Test\r\n" "v"}
                    "not-a-map"
                    5]]
           (let [r (ssrf/request c (url "a.test" "/ok") {:headers h})]
@@ -410,7 +1348,15 @@
 
     (testing "make-client rejects invalid construction args with ex-info"
       (doseq [opts [{:hop-timeout-ms 0} {:budget-ms -1} {:max-connections 0}
+                    {:body-timeout-ms 0} {:min-body-bytes-per-sec 0}
+                    {:as :xml} {:as "bytes"}
+                    {:content-types #{}} {:content-types [""]}
+                    {:content-types "text/html"}
+                    {:idn? "yes"} {:allow-idn? 1}
+                    {:idn? true :allow-idn? false}
                     {:user-agent 123} {:headers {" Host" "x"}}
+                    {:headers {"X-Test" "a\r\nb"}}
+                    {:headers {"X-Test" "a\u0000b"}}
                     {:resolver 42} {:resolver "not-a-fn"}
                     {:allow-addresses ["not-an-ip"]}]]
         (is (thrown? clojure.lang.ExceptionInfo (ssrf/make-client opts)) (pr-str opts)))))))
