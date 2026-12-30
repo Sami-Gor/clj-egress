@@ -1,0 +1,15 @@
+# Dependabot version updates.
+#
+# Only GitHub Actions are covered here. Dependabot has no Clojure (deps.edn)
+# ecosystem, and its Maven ecosystem only reads pom.xml files. This project
+# declares its dependencies in deps.edn and generates pom.xml at build time
+# (clojure -T:build jar), so no pom.xml is committed for Dependabot to read.
+# Clojure and Apache HttpClient updates are instead checked for known
+# vulnerabilities by the OSV-Scanner workflow, which generates a pom.xml from
+# deps.edn before scanning.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

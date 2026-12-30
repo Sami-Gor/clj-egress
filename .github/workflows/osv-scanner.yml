@@ -1,0 +1,83 @@
+# OSV-Scanner vulnerability scan of the resolved runtime dependencies.
+#
+# OSV-Scanner does not understand deps.edn, so the job first generates a
+# pom.xml from deps.edn with "clojure -X:deps mvn-pom". OSV-Scanner reads
+# pom.xml and resolves transitive Maven dependencies.
+#
+# The scanner runs from the pinned google/osv-scanner-action container image
+# (the same image the official reusable workflows use). A single job is used
+# instead of the reusable workflows because those check out the repository
+# themselves and cannot generate the pom.xml first.
+
+name: OSV-Scanner
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '30 12 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: Scan dependencies (pom.xml generated from deps.edn)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # Required to upload SARIF to code scanning.
+      security-events: write # Upload SARIF to the Security tab.
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Clojure CLI
+        uses: DeLaGuardo/setup-clojure@904f30e4c15ed93873427f018aac3de830a2f04a # 13.8.0
+        with:
+          cli: 1.12.8.1686
+
+      - name: Generate pom.xml from deps.edn
+        run: |
+          set -euo pipefail
+          clojure -X:deps mvn-pom
+          test -s pom.xml
+          cat pom.xml
+
+      - name: Run OSV-Scanner
+        id: scan
+        continue-on-error: true
+        uses: google/osv-scanner-action/osv-scanner-action@b063649de1d90608953d3544d68935524358a428 # v2.8.1
+        with:
+          scan-args: |-
+            --lockfile=pom.xml
+            --format=sarif
+            --output-file=osv-results.sarif
+            .
+
+      - name: Upload to code scanning
+        # Fork pull requests get a read-only token and cannot upload SARIF.
+        if: >-
+          !cancelled() && hashFiles('osv-results.sarif') != '' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: osv-results.sarif
+
+      - name: Fail if vulnerabilities were found or the scan failed
+        if: steps.scan.outcome == 'failure'
+        run: |
+          echo "OSV-Scanner reported vulnerabilities or failed to scan; see the log above." >&2
+          exit 1
