@@ -172,6 +172,23 @@
             segment (subs in 0 end)]
         (recur (subs in end) (str out segment))))))
 
+(defn check-url-length
+  "Validate raw initial URL length before any regex or IDN normalization.
+  Returns nil when `raw` is a non-empty string within `max-url-length`,
+  otherwise a structured `:ssrf/invalid-url` failure."
+  [raw]
+  (cond
+    (not (string? raw))
+    (fail :ssrf/invalid-url "URL must be a string")
+
+    (empty? raw)
+    (fail :ssrf/invalid-url "URL is empty")
+
+    (> (count raw) max-url-length)
+    (fail :ssrf/invalid-url (str "URL is too long (maximum " max-url-length " characters)"))
+
+    :else nil))
+
 (defn parse-url
   "Parse and validate an absolute http/https URL.
 
@@ -192,13 +209,10 @@
     :origin   [scheme host port]
     :uri      java.net.URI of the normalized URL (including fragment)"
   [raw]
-  (if-not (string? raw)
-    (fail :ssrf/invalid-url "URL must be a string")
+  (if-let [length-error (check-url-length raw)]
+    length-error
     (let [s raw]
       (cond
-        (or (empty? s) (> (count s) max-url-length))
-        (fail :ssrf/invalid-url "URL is empty or too long")
-
         (not (re-matches #"[\x21-\x7e]+" s))
         (fail :ssrf/invalid-url "URL contains whitespace, control, or non-ASCII characters")
 

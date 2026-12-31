@@ -242,6 +242,25 @@
     (is (= :ssrf/bad-redirect (get-in r [:error :code])))
     (is (= "redirect location too long" (get-in r [:error :message])))))
 
+(deftest initial-url-too-long-test
+  (testing "initial URLs over max-url-length fail closed with :ssrf/invalid-url"
+    (let [long-url (str "http://example.com/" (apply str (repeat url/max-url-length "a")))
+          r (url/parse-url long-url)]
+      (is (false? (:ok? r)) (pr-str r))
+      (is (= :ssrf/invalid-url (get-in r [:error :code])) (pr-str r))
+      (is (= (str "URL is too long (maximum " url/max-url-length " characters)")
+             (get-in r [:error :message]))
+          (pr-str r))))
+  (testing "check-url-length enforces the cap before parsing"
+    (let [prefix "http://example.com/"
+          at-cap (str prefix (apply str (repeat (- url/max-url-length (count prefix)) "a")))]
+      (is (= url/max-url-length (count at-cap)))
+      (is (nil? (url/check-url-length at-cap)))
+      (is (false? (:ok? (url/check-url-length (str at-cap "a")))))
+      (is (= :ssrf/invalid-url (get-in (url/check-url-length (str at-cap "a")) [:error :code])))
+      (is (= :ssrf/invalid-url (get-in (url/check-url-length "") [:error :code])))
+      (is (= :ssrf/invalid-url (get-in (url/check-url-length nil) [:error :code]))))))
+
 (deftest default-port-origin-comparison-test
   (let [u (fn [s] (parsed s))]
     (testing "explicit default ports are equivalent to implicit ones"

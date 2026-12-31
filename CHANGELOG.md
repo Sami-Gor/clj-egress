@@ -38,6 +38,7 @@ Feature and hardening work merged in PR #33 (`e1ed8c7`), plus changes accumulate
 - Normalize RFC 3986 dot-segments in parsed URL paths and stop fragment-only redirects after returning the current response (one hop). Audit ref F-35.
 - Reject ASCII control characters (`0x00`–`0x1F`, `0x7F`) in custom request header values and redirect `Location` values fail-closed as `:ssrf/invalid-header` / `:ssrf/bad-redirect`.
 - Reject alternative dot/separator characters and malformed IDN labels fail-closed as `:ssrf/invalid-host`; only valid round-tripping `xn--` labels within 1–63 octets are accepted when IDN normalization is enabled.
+- Enforce HTTP/1.1 response header limits via `Http1Config` (`maxHeaderCount` 200, `maxLineLength` 8192), surfaced as structured `:ssrf/connection-failed` errors; reject caller-supplied framing/routing headers (`Host`, `Connection`, `Content-Length`, `Transfer-Encoding`, `TE`, etc.) case-insensitively with `:ssrf/invalid-header`; cap initial URLs at 8192 characters (`:ssrf/invalid-url`) and redirect `Location` values at 2048 characters (`:ssrf/bad-redirect`) before regex/IDN normalization.
 
 ## [0.1.0] — 2026-12-15
 

@@ -6,7 +6,7 @@
             [qrsl.ssrf.ip :as ip]
             [qrsl.ssrf.test-support :as ts]
             [qrsl.ssrf.url :as qurl])
-  (:import (com.sun.net.httpserver HttpHandler HttpsConfigurator HttpsExchange HttpsServer)
+  (:import (com.sun.net.httpserver Headers HttpHandler HttpsConfigurator HttpsExchange HttpsServer)
            (java.io IOException)
            (java.net InetAddress)
            (java.security KeyStore)
@@ -61,6 +61,17 @@
           method (.getRequestMethod ex)]
       (cond
         (= p "/ok") (ts/send-response ex 200 "hello")
+        (= p "/many-headers")
+        (do
+          (let [^Headers hdrs (.getResponseHeaders ex)]
+            (doseq [i (range 250)]
+              (.add hdrs (str "X-Header-" i) "value")))
+          (ts/send-response ex 200 "many-headers"))
+        (= p "/long-header")
+        (do
+          (let [^Headers hdrs (.getResponseHeaders ex)]
+            (.add hdrs "X-Long" (apply str (repeat 9000 "a"))))
+          (ts/send-response ex 200 "long-header"))
         (= p "/big") (ts/send-response ex 200 (apply str (repeat 1000 "a")))
         (= p "/echo-auth") (ts/send-response ex 200 (str "auth=" (or (ts/header-value ex "Authorization") "none")))
         (= p "/echo-host") (ts/send-response ex 200 (str "host=" (or (ts/header-value ex "Host") "none")))
@@ -1360,6 +1371,85 @@
                     {:resolver 42} {:resolver "not-a-fn"}
                     {:allow-addresses ["not-an-ip"]}]]
         (is (thrown? clojure.lang.ExceptionInfo (ssrf/make-client opts)) (pr-str opts)))))))
+
+(deftest response-header-limit-test
+  (with-client (base-opts)
+    (fn [c]
+      (testing "response exceeding Http1Config maxHeaderCount fails closed without throwing"
+        (let [r (ssrf/request c (url "a.test" "/many-headers"))]
+          (is (map? r) (pr-str r))
+          (is (false? (:ok? r)) (pr-str r))
+          (is (= :ssrf/connection-failed (get-in r [:error :code])) (pr-str r))
+          (is (re-find #"(?i)header count" (get-in r [:error :message])) (pr-str r))
+          (is (= 1 (get-in r [:error :hop])) (pr-str r))))
+      (testing "response exceeding Http1Config maxLineLength fails closed without throwing"
+        (let [r (ssrf/request c (url "a.test" "/long-header"))]
+          (is (map? r) (pr-str r))
+          (is (false? (:ok? r)) (pr-str r))
+          (is (= :ssrf/connection-failed (get-in r [:error :code])) (pr-str r))
+          (is (re-find #"(?i)line length" (get-in r [:error :message])) (pr-str r))))
+      (testing "header-limit violations are also structured for resolve-redirects"
+        (let [r (ssrf/resolve-redirects c (url "a.test" "/many-headers"))]
+          (is (map? r) (pr-str r))
+          (is (false? (:ok? r)) (pr-str r))
+          (is (= :ssrf/connection-failed (get-in r [:error :code])) (pr-str r)))))))
+
+(deftest forbidden-request-headers-test
+  (with-client (base-opts)
+    (fn [c]
+      (testing "caller framing/routing headers are rejected case-insensitively with :ssrf/invalid-header"
+        (doseq [h [{"Host" "evil.example"}
+                   {"HOST" "evil.example"}
+                   {"hOsT" "evil.example"}
+                   {"Connection" "keep-alive"}
+                   {"connection" "close"}
+                   {"Content-Length" "10"}
+                   {"content-length" "10"}
+                   {"Transfer-Encoding" "chunked"}
+                   {"TRANSFER-ENCODING" "chunked"}
+                   {"TE" "trailers"}
+                   {"te" "trailers"}
+                   {"Accept-Encoding" "gzip"}
+                   {"Upgrade" "websocket"}
+                   {"Proxy-Connection" "keep-alive"}
+                   {"Trailer" "X-Test"}
+                   {:Host "evil.example"}]]
+          (let [r (ssrf/request c (url "a.test" "/ok") {:headers h})]
+            (is (false? (:ok? r)) (pr-str h))
+            (is (= :ssrf/invalid-header (get-in r [:error :code])) (pr-str [h r]))
+            (is (re-find #"(?i)managed by clj-egress" (get-in r [:error :message]))
+                (pr-str [h r])))))
+      (testing "ordinary caller headers are still accepted"
+        (let [r (ssrf/request c (url "a.test" "/ok") {:headers {"X-Custom" "ok"}})]
+          (is (true? (:ok? r)) (pr-str r))))))
+  (testing "forbidden default headers are rejected at client construction"
+    (doseq [h [{"Host" "evil.example"}
+               {"Connection" "keep-alive"}
+               {"Content-Length" "10"}
+               {"TRANSFER-ENCODING" "chunked"}
+               {"Te" "trailers"}]]
+      (let [e (try (ssrf/make-client {:headers h})
+                   nil
+                   (catch clojure.lang.ExceptionInfo e e))]
+        (is (some? e) (pr-str h))
+        (is (= :ssrf/invalid-header (:code (ex-data e))) (pr-str [h (ex-data e)]))))))
+
+(deftest initial-url-length-limit-test
+  (with-client (base-opts)
+    (fn [c]
+      (testing "over-long initial URL fails closed with :ssrf/invalid-url"
+        (let [too-long (str (url "a.test" "/")
+                            (apply str (repeat qurl/max-url-length "a")))
+              r (ssrf/request c too-long)]
+          (is (false? (:ok? r)) (pr-str r))
+          (is (= :ssrf/invalid-url (get-in r [:error :code])) (pr-str r))
+          (is (re-find #"(?i)too long" (get-in r [:error :message])) (pr-str r))))
+      (testing "length check runs before IDN normalization"
+        (let [too-long (str "http://" (apply str (repeat 8200 "ü")) ".example/")
+              r (ssrf/request c too-long {:idn? true})]
+          (is (false? (:ok? r)) (pr-str r))
+          (is (= :ssrf/invalid-url (get-in r [:error :code])) (pr-str r))
+          (is (re-find #"(?i)too long" (get-in r [:error :message])) (pr-str r)))))))
 
 (deftest saturated-budget-does-not-overflow-test
   (testing "Long/MAX_VALUE budget at client construction and per-call does not overflow"
