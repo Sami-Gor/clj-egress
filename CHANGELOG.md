@@ -15,6 +15,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Add `Expect` to the caller-forbidden request headers (`:ssrf/invalid-header`); `Content-Type` remains caller-controlled via `:headers` while `Content-Length` and `Transfer-Encoding` stay client-managed.
 - `resolve-redirects` rejects a per-call `:body` with `:ssrf/invalid-option`.
+- Per-call `:headers` are now merged with the client's default `:headers` instead of replacing them. Header names are matched case-insensitively, per-call values override defaults without appending, and case-insensitive duplicate names within one supplied map are rejected with `:ssrf/invalid-header`. Dropping a client default header per call is not supported yet.
+- Final non-followed 3xx responses in `request` (`:follow-redirects? false`, a 3xx without a `Location` header, or a fragment-only redirect stop) now return a bounded `:body` subject to `:max-response-bytes` and the per-hop deadline, with an accurate `:truncated?` flag. Followed redirects still discard bodies without reading them, and `resolve-redirects` remains bodyless (no `:body` key).
+- Explicit `User-Agent` headers (client default or per-call) take precedence over the `:user-agent` option, which is treated as the fallback.
 
 ### Security
 

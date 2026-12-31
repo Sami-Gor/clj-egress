@@ -657,7 +657,11 @@
                                nil creates a virtual-thread executor on JDK 21+
                                or a bounded daemon pool on JDK 17+. Caller-owned
                                executors are never shut down by close!.
-    :user-agent                \"qrsl-ssrf/0.1\"
+    :user-agent                \"qrsl-ssrf/0.1\"  fallback when no explicit
+                               User-Agent :headers entry is supplied
+    :headers                   {}  default request headers; per-call :headers
+                               merge over these case-insensitively (per-call
+                               wins; duplicate names within one map rejected)
     :allow-loopback?           false  test-only: exempts 127.0.0.1 and ::1
     :allow-addresses           #{}    test-only: set of IP-literal strings to
                                exempt from the blocklist
@@ -843,15 +847,16 @@
         s))
 
 (defn- normalize-request-headers
-  "Validate and normalize caller-supplied headers.
+  "Validate and normalize one caller-supplied header map.
 
   Returns `{:ok? true :headers {lowercase-name string-value}}` or
   `{:ok? false :error {:code :ssrf/invalid-header …}}`. Header names must be
   RFC 9110 tokens (no leading/trailing whitespace); values must be strings
-  without ASCII control characters. Caller-supplied framing/routing headers
-  managed by the client (for example Host, Connection, Content-Length,
-  Transfer-Encoding and TE) are rejected with `:ssrf/invalid-header` before
-  any request reaches HttpClient."
+  without ASCII control characters. Names are compared case-insensitively, and
+  two names that differ only in case within this same map are rejected.
+  Caller-supplied framing/routing headers managed by the client (for example
+  Host, Connection, Content-Length, Transfer-Encoding, TE and Expect) are
+  rejected with `:ssrf/invalid-header` before any request reaches HttpClient."
   [headers]
   (cond
     (nil? headers)
@@ -873,17 +878,22 @@
       (if bad
         (opt-error :ssrf/invalid-header
                    (str "invalid header name or value: " (pr-str (first bad))))
-        (let [normalized (into {}
-                               (map (fn [[k v]] [(lower-case (header-name k)) v]))
-                               entries)
-              forbidden (some (fn [[k _]]
-                                (when (contains? forbidden-request-headers k) k))
-                              normalized)]
-          (if forbidden
+        (let [normalized (mapv (fn [[k v]] [(lower-case (header-name k)) v]) entries)
+              duplicate-names (->> normalized
+                                   (group-by first)
+                                   (keep (fn [[n vs]] (when (> (count vs) 1) n)))
+                                   sort)]
+          (if (seq duplicate-names)
             (opt-error :ssrf/invalid-header
-                       (str "forbidden request header " (pr-str forbidden)
-                            ": managed by clj-egress and may not be set by callers"))
-            {:ok? true :headers normalized}))))))
+                       (str "duplicate header name(s) (case-insensitive): "
+                            (str/join ", " duplicate-names)))
+            (if-let [forbidden (some (fn [[k _]]
+                                       (when (contains? forbidden-request-headers k) k))
+                                     normalized)]
+              (opt-error :ssrf/invalid-header
+                         (str "forbidden request header " (pr-str forbidden)
+                              ": managed by clj-egress and may not be set by callers"))
+              {:ok? true :headers (into {} normalized)})))))))
 
 (defn- normalize-method
   "Allowlist the HTTP method against supported methods (:get, :head, :post)
@@ -1208,11 +1218,33 @@
         (catch IOException e
           {:ok? false :error :io :message (or (.getMessage e) "I/O error")})))))
 
+(defn- response-returned?
+  "Follow/stop decision shared with the redirect loop: true when a response
+  with `status` and `location` will be returned to the caller rather than
+  followed or turned into a redirect error. For a followed 3xx with a
+  `Location`, the only stop is a valid fragment-only location resolving to the
+  current href with a different fragment; every other followed redirect (or
+  invalid Location) discards the body without reading it."
+  [cur status location follow? idn?]
+  (cond
+    (not (contains? redirect-statuses status)) true
+    (not follow?) true
+    (nil? location) true
+    :else
+    (let [res (resolve-location-with-idn cur location idn?)]
+      (and (:ok? res)
+           (let [next-url (:url res)]
+             (and (= (:href cur) (:href next-url))
+                  (not= (:fragment cur) (:fragment next-url))))))))
+
 (defn- handle-response
   "Runs inside the HttpClient response handler. Verifies the peer address
   first, then reads (bounded) or discards the entity. `opts` is the effective
-  per-call options map (instance options merged with whitelisted call opts)."
-  [^HttpContext ctx ^ClassicHttpResponse resp opts method hop-deadline budget-deadline resolve-only?]
+  per-call options map (instance options merged with whitelisted call opts).
+  `will-return?` is the redirect loop's follow/stop decision for this response;
+  3xx bodies are read in request mode only when the response will be returned."
+  [^HttpContext ctx ^ClassicHttpResponse resp opts method hop-deadline budget-deadline
+   resolve-only? will-return?]
   (let [^HttpClientContext ctx (HttpClientContext/castOrCreate ctx)
         ^EndpointDetails ep (.getEndpointDetails ctx)
         remote (when ep (.getRemoteAddress ep))
@@ -1237,7 +1269,7 @@
                                        (has-control-chars? location)))
             read-body? (and (not resolve-only?)
                             (not= "HEAD" method)
-                            (not (contains? redirect-statuses status)))]
+                            (will-return? status location))]
         (cond
           location-invalid?
           (do
@@ -1362,8 +1394,11 @@
   `call-opts` is the effective per-call options map; `hop-cache` is the
   per-hop DNS cache (see *hop-resolution-cache*). `hop-deadline` is the
   absolute per-hop deadline (min(budget-deadline, hop start + :hop-timeout-ms)),
-  computed once per hop so a HEAD -> GET fallback cannot extend it."
-  [client call-opts cur method headers body budget-deadline hop-deadline resolve-only? hop-cache]
+  computed once per hop so a HEAD -> GET fallback cannot extend it.
+  `will-return?` is the redirect loop's follow/stop decision, passed to the
+  response handler so only final responses have their bodies read."
+  [client call-opts cur method headers body budget-deadline hop-deadline resolve-only?
+   hop-cache will-return?]
   (let [now (System/currentTimeMillis)
         remaining-budget (- (long budget-deadline) now)
         remaining-hop (- (long hop-deadline) now)
@@ -1390,7 +1425,8 @@
             handler (reify HttpClientResponseHandler
                       (handleResponse [_ resp]
                         (let [^ClassicHttpResponse r resp]
-                          (handle-response ctx r call-opts method hop-deadline budget-deadline resolve-only?))))
+                          (handle-response ctx r call-opts method hop-deadline budget-deadline
+                                           resolve-only? will-return?))))
             executor ^Executor (:executor client)
             task (FutureTask.
                   ^Callable (fn []
@@ -1497,18 +1533,19 @@
   "For `resolve-redirects`, a HEAD that receives 405/501 is retried with GET
   (destination resolution only, body discarded). Both attempts share one
   per-hop DNS cache, so the hop still performs a single DNS resolution."
-  [client call-opts cur method headers body budget-deadline resolve-only?]
+  [client call-opts cur method headers body budget-deadline resolve-only? will-return?]
   (let [hop-cache (atom {})
         now (System/currentTimeMillis)
         hop-timeout (long (:hop-timeout-ms call-opts))
         hop-deadline (min (long budget-deadline) (saturating-add now hop-timeout))
         r (execute-hop client call-opts cur method headers body budget-deadline hop-deadline
-                       resolve-only? hop-cache)]
+                       resolve-only? hop-cache will-return?)]
     (if (and (:ok? r)
              resolve-only?
              (= "HEAD" method)
              (contains? #{405 501} (get-in r [:response :status])))
-      (execute-hop client call-opts cur "GET" headers nil budget-deadline hop-deadline true hop-cache)
+      (execute-hop client call-opts cur "GET" headers nil budget-deadline hop-deadline
+                   true hop-cache will-return?)
       r)))
 
 (defn- next-method [status method]
@@ -1549,7 +1586,10 @@
 
 (defn- validate-call-opts
   "Validate per-call options against the whitelist and return the single
-  effective options map used for the rest of the request."
+  effective options map used for the rest of the request. Per-call `:headers`
+  are validated on their own (so case-insensitive duplicates and forbidden
+  names inside that map are rejected) and then merged over the client default
+  headers; per-call values win and values are never appended."
   [base-opts opts mode]
   (cond
     (not (map? opts))
@@ -1572,7 +1612,11 @@
               max-bytes (check-nonneg-long :max-response-bytes (:max-response-bytes candidate))
               max-request (check-positive-long :max-request-bytes (:max-request-bytes candidate))
               follow (check-boolean :follow-redirects? (:follow-redirects? candidate))
-              headers (normalize-request-headers (:headers candidate))
+              call-headers (normalize-request-headers (:headers opts))
+              headers (if (:ok? call-headers)
+                        {:ok? true
+                         :headers (merge (:headers base-opts) (:headers call-headers))}
+                        call-headers)
               method (normalize-method (:allowed-methods base-opts) (:method candidate))
               raw-body (:body candidate)
               body-check (cond
@@ -1710,8 +1754,11 @@
                              :error (merge e {:hop hop-no :url href :host (:host cur)})
                              :hops (conj done-hops {:url href :status nil :method method :blocked true})
                              :final-url href})
-                          (let [attempt (execute-hop-with-fallback client call-opts cur method headers body
-                                                                   deadline (= mode :resolve-redirects))]
+                          (let [resolve-only? (= mode :resolve-redirects)
+                                will-return? (fn [status location]
+                                               (response-returned? cur status location follow? idn?))
+                                attempt (execute-hop-with-fallback client call-opts cur method headers body
+                                                                   deadline resolve-only? will-return?)]
                             (if-not (:ok? attempt)
                               (let [e (:error attempt)]
                                 {:ok? false
@@ -1818,7 +1865,10 @@
     :method               :get (default), :head, or :post when :post is
                           enabled via the client's :allowed-methods
                           (\"GET\" / \"HEAD\" / \"POST\" accepted)
-    :headers              map of header names (string/keyword) to string values
+    :headers              map of header names (string/keyword) to string values;
+                          merged with client default headers case-insensitively,
+                          per-call values override defaults, duplicate names
+                          within one map return :ssrf/invalid-header
     :body                 optional request body for POST only: a string
                           (UTF-8 encoded) or byte[] (copied snapshot);
                           streams and other types are rejected. Same-origin
@@ -1838,7 +1888,8 @@
                           (case-insensitive, parameters ignored)
     :idn?                 default false; allow and normalize Unicode IDN hosts
                           to punycode A-labels via Java IDN (UTS #46-style)
-    :follow-redirects?    default true
+    :follow-redirects?    default true; false returns the 3xx response as-is,
+                          including its bounded body
 
   Instance-level options such as `:resolver`, `:allow-loopback?`,
   `:allow-addresses`, `:allowed-hosts`, `:blocked-hosts`, `:allowed-cidrs` and
