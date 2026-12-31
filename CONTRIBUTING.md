@@ -4,7 +4,7 @@ Thanks for helping improve `clj-egress` (`io.github.sami-gor/clj-egress`).
 
 ## Requirements
 
-- JDK 21+
+- Java 17+ (virtual threads on JDK 21+; bounded daemon-thread fallback on JDK 17–20; CI runs on JDK 21)
 - Clojure CLI (1.12.x)
 - `clj-kondo` (for linting)
 
@@ -45,9 +45,9 @@ clojure -T:build clean
 clojure -T:build jar
 ```
 
-This builds `target/clj-egress-0.1.0-SNAPSHOT.jar` and writes the generated POM
+This builds `target/clj-egress-0.2.0.jar` and writes the generated POM
 to `target/classes/META-INF/maven/io.github.sami-gor/clj-egress/pom.xml`. To install the
-snapshot into your local `~/.m2` repository:
+artifact into your local `~/.m2` repository:
 
 ```bash
 clojure -T:build install

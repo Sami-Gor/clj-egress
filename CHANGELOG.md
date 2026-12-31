@@ -3,7 +3,28 @@
 All notable changes to `io.github.sami-gor/clj-egress` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.2.0] — Unreleased
+## [0.2.0] — 2026-12-31
+
+Feature and hardening work merged in PR #33 (`e1ed8c7`), plus changes accumulated since 0.1.0.
+
+### Added
+
+- Binary response body handling with `:as :bytes` returning a raw `byte[]`, and optional `:content-types` response media-type allowlisting (case-insensitive, parameters ignored; missing or disallowed types fail with `:ssrf/content-type-not-allowed`). The default remains UTF-8 string decoding.
+- Injectable `:executor` option on `make-client` for caller-owned `java.util.concurrent.Executor` instances (never shut down by `close!`). When omitted, JDK 21+ uses per-task virtual threads and JDK 17–20 falls back to a bounded daemon-thread `ThreadPoolExecutor`.
+- Opt-in UTS #46 IDN host normalization via `:idn?` / `:allow-idn?` (default `false`), using Java `IDN.toASCII` with STD3 ASCII rules and unassigned code points disallowed, plus dot/separator hardening and label/hyphen validation for `xn--` punycode labels (leading/trailing hyphens, reserved `--` at label positions 3–4, 1–63 octet bounds, and round-trip validation).
+- Custom host and CIDR policy hooks: `:allowed-hosts`, `:blocked-hosts`, `:allowed-cidrs`, and `:blocked-cidrs` (with aliases), enforced on every hop and at post-connect peer verification. Block rules always win; non-empty allowlists restrict allowed hosts/addresses.
+- Body-read timeout `:body-timeout-ms` and minimum average throughput floor `:min-body-bytes-per-sec` (500 ms grace period) to abort slow/trickle body reads with `:ssrf/timeout`.
+- `with-client` helper macro for scoped client cleanup via `try`/`finally` without requiring `AutoCloseable`.
+
+### Changed
+
+- Java 17+ is now supported. On JDK 21+ the default `:executor` uses per-task virtual threads; on JDK 17–20 it falls back to a bounded daemon-thread `ThreadPoolExecutor`.
+- Hardened redirect and `Location` handling: empty/whitespace-only and control-character `Location` values fail closed as `:ssrf/bad-redirect`; protocol-relative `Location` values resolve against the current hop and pass the full scheme, host, IP/CIDR, redirect-cap, loop, and cross-origin header-stripping checks. Unicode and punycode host forms are compared consistently for same-origin redirects.
+- Custom host/CIDR policies are normalized to lowercase ASCII/punycode and matched at exact-host and dot-boundary subdomain levels.
+
+### Fixed
+
+- Redirect handling preserves the HEAD method across subsequent hops after a 405/501 GET fallback (#27).
 
 ### Removed
 
@@ -15,6 +36,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Validate URL and redirect `Location` input without trimming first, so leading/trailing spaces, Unicode whitespace, and over-length inputs fail closed as `:ssrf/invalid-url` / `:ssrf/bad-redirect`. Audit ref F-33.
 - Reject underscore (`_`) hostname labels as `:ssrf/invalid-host`, matching RFC 1123 and `java.net.URI.getHost()`. Audit ref F-34.
 - Normalize RFC 3986 dot-segments in parsed URL paths and stop fragment-only redirects after returning the current response (one hop). Audit ref F-35.
+- Reject ASCII control characters (`0x00`–`0x1F`, `0x7F`) in custom request header values and redirect `Location` values fail-closed as `:ssrf/invalid-header` / `:ssrf/bad-redirect`.
+- Reject alternative dot/separator characters and malformed IDN labels fail-closed as `:ssrf/invalid-host`; only valid round-tripping `xn--` labels within 1–63 octets are accepted when IDN normalization is enabled.
 
 ## [0.1.0] — 2026-12-15
 

@@ -35,7 +35,7 @@ At connection time, a custom Apache HttpClient 5 DnsResolver validates every add
 See [docs/attack-walkthrough.md](docs/attack-walkthrough.md) for step-by-step SSRF attack scenarios and the exact fail-closed results.
 
 **Project:** Public source at https://github.com/Sami-Gor/clj-egress.
-**Artifact:** `io.github.sami-gor/clj-egress` · **Root namespace:** `qrsl.ssrf` · **Runtime:** Clojure 1.12.8, JDK 21+ (virtual threads), Apache HttpClient 5.6.6.
+**Artifact:** `io.github.sami-gor/clj-egress` · **Root namespace:** `qrsl.ssrf` · **Runtime:** Clojure 1.12.8, Java 17+ (virtual threads on JDK 21+; bounded daemon-thread fallback on JDK 17–20), Apache HttpClient 5.6.6.
 
 ---
 
@@ -43,18 +43,18 @@ See [docs/attack-walkthrough.md](docs/attack-walkthrough.md) for step-by-step SS
 
 ### Add the dependency
 
-`clj-egress` is published on Clojars as `io.github.sami-gor/clj-egress` `0.1.0`.
+`clj-egress` is published on Clojars as `io.github.sami-gor/clj-egress` `0.2.0`.
 
 deps.edn:
 
 ```clojure
-{:deps {io.github.sami-gor/clj-egress {:mvn/version "0.1.0"}}}
+{:deps {io.github.sami-gor/clj-egress {:mvn/version "0.2.0"}}}
 ```
 
 Leiningen/Boot:
 
 ```clojure
-[io.github.sami-gor/clj-egress "0.1.0"]
+[io.github.sami-gor/clj-egress "0.2.0"]
 ```
 
 To build from source instead, see [Building and packaging](#building-and-packaging).
@@ -128,12 +128,12 @@ the SLF4J 2.0.19 override with `slf4j-nop` 2.0.19.
 
 ## Building and packaging
 
-Requires the Clojure CLI and JDK 21+.
+Requires the Clojure CLI and Java 17+ (virtual threads on JDK 21+; bounded daemon-thread fallback on JDK 17–20).
 
 ```bash
 clojure -T:build clean    # delete target/
-clojure -T:build jar      # build target/clj-egress-0.1.0.jar (+ pom.xml)
-clojure -T:build install  # install io.github.sami-gor/clj-egress 0.1.0 into ~/.m2
+clojure -T:build jar      # build target/clj-egress-0.2.0.jar (+ pom.xml)
+clojure -T:build install  # install io.github.sami-gor/clj-egress 0.2.0 into ~/.m2
 ```
 
 `jar` writes the generated POM to
@@ -411,13 +411,17 @@ $ clojure -M:test
 
 Running tests in #{"test"}
 
+Testing qrsl.ssrf.client-lifecycle-test
+
 Testing qrsl.ssrf.ip-test
 
 Testing qrsl.ssrf.rebinding-test
 
 Testing qrsl.ssrf.ssrf-test
 
-Ran 42 tests containing 714 assertions.
+Testing qrsl.ssrf.url-test
+
+Ran 74 tests containing 1357 assertions.
 0 failures, 0 errors.
 ```
 
@@ -500,7 +504,7 @@ $ clojure -M -e '(require (quote [qrsl.ssrf.core :as ssrf])) ... (ssrf/request c
 
 ---
 
-## Limitations (v0.1)
+## Limitations (v0.2)
 
 - **Hostnames are ASCII RFC 1123 by default; IDN is opt-in.** With `:idn?`
   false (default), non-ASCII hosts and non-ASCII paths are rejected

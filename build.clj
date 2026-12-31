@@ -4,7 +4,7 @@
             [deps-deploy.deps-deploy :as dd]))
 
 (def lib 'io.github.sami-gor/clj-egress)
-(def version "0.1.0")
+(def version "0.2.0")
 (def class-dir "target/classes")
 (def jar-file (format "target/clj-egress-%s.jar" version))
 (def scm-url "https://github.com/Sami-Gor/clj-egress")
