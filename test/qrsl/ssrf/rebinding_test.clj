@@ -111,8 +111,7 @@
                  (str "http://0x7f000001:" port "/")
                  (str "http://0x7f.1:" port "/")
                  (str "http://0177.0.0.1:" port "/")
-                 (str "http://127.1:" port "/")
-                 (str "http://127.0.0.1.:" port "/")]]
+                 (str "http://127.1:" port "/")]]
         (assert-blocked {} u)))
 
     (testing "counter is strictly zero after every blocked case"

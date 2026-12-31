@@ -228,8 +228,18 @@ Anything unparseable, `nil`, or of an unexpected length is **blocked**
 | `:max-redirects` | `5` | Redirects followed before `:ssrf/too-many-redirects` |
 | `:budget-ms` | `5000` | Total wall-clock budget per call |
 | `:hop-timeout-ms` | `2000` | Per-hop connect/socket/response timeout |
+| `:body-timeout-ms` | `nil` | Maximum time to read the response body after headers arrive; expiry returns `:ssrf/timeout` |
+| `:min-body-bytes-per-sec` | `nil` | Minimum average body throughput floor (checked after a 500 ms grace period); slower bodies abort with `:ssrf/timeout` |
+| `:as` | `:string` | Response `:body` representation: `:string` (UTF-8 decoded) or `:bytes` (`byte[]`) |
+| `:content-types` | `nil` | Optional collection of allowed response media types (case-insensitive, parameters ignored); missing/disallowed returns `:ssrf/content-type-not-allowed` |
+| `:idn?` | `false` | Opt-in IDN host normalization (UTS #46 via Java `IDN`, STD3 rules, unassigned code points disallowed) to punycode `xn--...` before RFC 1123 validation, DNS pinning and redirect checks. When false, non-ASCII hosts are rejected. Alias: `:allow-idn?` |
+| `:allowed-hosts` | `nil` | Optional collection of allowed hostname patterns. Matches exact hosts or subdomain suffixes, normalized to lowercase ASCII/punycode. A non-empty list restricts allowed hosts. Aliases: `:allow-hosts`, `:allowed-hostnames`, `:host-allowlist` |
+| `:blocked-hosts` | `nil` | Optional collection of blocked hostname patterns; same matching/normalization as `:allowed-hosts` and always takes precedence. Aliases: `:block-hosts`, `:deny-hosts`, `:blocked-hostnames`, `:host-blocklist` |
+| `:allowed-cidrs` | `nil` | Optional collection of allowed IPv4/IPv6 literals or CIDR ranges (e.g. `"192.0.2.10/32"`, `"2001:db8::/48"`). A non-empty list restricts IPs and explicitly permits matching otherwise blocked private/transition ranges. Aliases: `:allow-cidrs`, `:allowed-networks`, `:allowed-ips`, `:ip-allowlist`, `:cidr-allowlist` |
+| `:blocked-cidrs` | `nil` | Optional collection of blocked IPv4/IPv6 literals or CIDR ranges; always takes precedence over allow rules. Aliases: `:block-cidrs`, `:deny-cidrs`, `:blocked-networks`, `:blocked-ips`, `:ip-blocklist`, `:cidr-blocklist` |
 | `:max-response-bytes` | `65536` | Body cap; larger bodies are truncated (`:truncated? true`) |
 | `:max-connections` | `16` | Pool size |
+| `:executor` | `nil` | Optional caller-owned `java.util.concurrent.Executor`; never shut down by `close!`. When `nil`, uses per-task virtual threads on JDK 21+ or a bounded daemon `ThreadPoolExecutor` on JDK 17+ |
 | `:user-agent` | `"qrsl-ssrf/0.1"` | User-Agent header |
 | `:headers` | `{}` | Default request headers |
 | `:follow-redirects?` | `true` | Set false to return the 3xx response as-is |
@@ -240,14 +250,26 @@ Anything unparseable, `nil`, or of an unexpected length is **blocked**
 > `:allow-loopback?` and `:allow-addresses` exist only to test against local
 > `HttpServer` fixtures. Never enable them from untrusted configuration.
 
+Custom host/CIDR policy options are instance-level only, validated fail-closed
+at `make-client` construction, and rejected per call with
+`:ssrf/invalid-option`. Block rules always win. A non-empty `:allowed-hosts` or
+`:allowed-cidrs` list restricts allowed hosts/addresses; matching
+`:allowed-cidrs` entries can explicitly permit otherwise blocked private or
+transition ranges (6to4, Teredo, NAT64). Host patterns are normalized to
+lowercase ASCII/punycode (consistent with `:idn?`), and host matching applies
+to exact hosts and dot-boundary subdomain suffixes on every hop.
+
 ### `(request client url-or-opts)` / `(request client url opts)`
 
 Per-call options: `:url`, `:method` (`:get` default, `:head`), `:headers`,
 and overrides for `:max-redirects`, `:budget-ms`, `:max-response-bytes`,
-`:hop-timeout-ms`, `:follow-redirects?`. Instance-level options (`:resolver`,
+`:hop-timeout-ms`, `:body-timeout-ms`, `:min-body-bytes-per-sec`,
+`:as`, `:content-types`, `:idn?` (alias `:allow-idn?`), `:follow-redirects?`.
+Instance-level options (`:resolver`,
 `:allow-loopback?`, `:allow-addresses`, `:allow-public-transition?`,
-`:max-connections`, `:user-agent`) are configured on `make-client` only and
-are rejected per call with `:ssrf/invalid-option`.
+`:allowed-hosts`, `:blocked-hosts`, `:allowed-cidrs`, `:blocked-cidrs`,
+`:max-connections`, `:executor`, `:user-agent`) are configured on
+`make-client` only and are rejected per call with `:ssrf/invalid-option`.
 
 Success: `{:ok? true :status int :final-url string :hops [...] :headers {...} :body string :truncated? bool}`
 
@@ -270,7 +292,10 @@ to close one client in a `finally` block, even when the body throws.
 
 ### `(close! client)`
 
-Closes the client and shuts down its executor. Idempotent.
+Closes the HTTP client and connection manager. If `clj-egress` created the
+default executor, `close!` shuts it down; a caller-supplied `:executor` is
+never shut down by `close!` (or `with-client`), so shared application pools
+remain usable. Idempotent; returns true.
 
 ### Hop shape
 
@@ -288,15 +313,17 @@ Closes the client and shuts down its executor. Idempotent.
 
 | Code | Meaning |
 |---|---|
-| `:ssrf/blocked-ip` | IP literal or any DNS answer is non-global (blocked by the literal gate or the connect-time resolver) |
-| `:ssrf/peer-blocked-ip` | Post-connect peer address failed the blocklist |
+| `:ssrf/blocked-ip` | IP literal or any DNS answer is blocked by the built-in policy or custom `:blocked-cidrs` / restricted `:allowed-cidrs` |
+| `:ssrf/blocked-host` | Hostname is blocked by `:blocked-hosts` or not in a non-empty `:allowed-hosts` allowlist |
+| `:ssrf/peer-blocked-ip` | Post-connect peer address failed the blocklist/CIDR policy |
 | `:ssrf/dns-failure` | DNS returned empty/unusable answers or failed |
 | `:ssrf/invalid-url` | Not a parsable absolute http/https URL |
 | `:ssrf/unsupported-scheme` | Scheme (initial or redirect `Location`) is not `http`/`https` |
 | `:ssrf/credentials-in-url` | URL carries `user:pass@` or `user@` |
 | `:ssrf/invalid-host` | Malformed host / IPv6 literal / unbracketed IPv6 |
 | `:ssrf/invalid-port` | Port outside 1–65535 or non-numeric |
-| `:ssrf/bad-redirect` | Malformed, empty or over-long `Location` |
+| `:ssrf/content-type-not-allowed` | Response `Content-Type` is missing or not in the configured `:content-types` allowlist |
+| `:ssrf/bad-redirect` | Malformed, empty/whitespace-only, control-character, or over-long `Location` |
 | `:ssrf/too-many-redirects` | Redirect cap exceeded |
 | `:ssrf/redirect-loop` | A URL was revisited |
 | `:ssrf/budget-exhausted` | Total budget expired (request cancelled) |
@@ -475,32 +502,65 @@ $ clojure -M -e '(require (quote [qrsl.ssrf.core :as ssrf])) ... (ssrf/request c
 
 ## Limitations (v0.1)
 
-- **URL subset is deliberately ASCII-only.** Non-ASCII hosts (IDN/punycode)
-  and non-ASCII paths are rejected (`:ssrf/invalid-url` / `:ssrf/invalid-host`)
-  rather than delegated to `java.net.URI`/`URL`, whose host handling differs
-  from browsers. This is a fail-closed choice, not an oversight.
+- **Hostnames are ASCII RFC 1123 by default; IDN is opt-in.** With `:idn?`
+  false (default), non-ASCII hosts and non-ASCII paths are rejected
+  (`:ssrf/invalid-url` / `:ssrf/invalid-host`) rather than delegated to
+  `java.net.URI`/`URL`, whose host handling differs from browsers. With
+  `:idn? true` (or `:allow-idn? true`), Unicode hostnames are converted using
+  Java IDN (UTS #46-style punycode, STD3 ASCII rules, unassigned code points
+  disallowed) to `xn--...` A-labels before RFC 1123 hostname validation, DNS
+  resolution, `Host` header generation, origin checks and hop metadata.
+  Non-ASCII paths remain rejected; invalid or disallowed IDN labels fail closed
+  as `:ssrf/invalid-host`. Leading, empty/consecutive, or trailing dots
+  (`example.`, `bücher.example.`) and non-ASCII dot/separator characters
+  (e.g., U+3002, U+FF0E, U+FF61) are rejected as `:ssrf/invalid-host` rather
+  than silently normalized or ignored.
 - **Whitespace is not trimmed.** URL and redirect `Location` inputs are
   validated exactly as provided; leading/trailing spaces and Unicode
   whitespace are rejected (`:ssrf/invalid-url` / `:ssrf/bad-redirect`).
 - **Hostnames follow RFC 1123 labels.** Underscores in hostnames are rejected
-  (`:ssrf/invalid-host`), matching `java.net.URI.getHost()`; hyphenated labels
-  remain valid.
+  (`:ssrf/invalid-host`), matching `java.net.URI.getHost()`; leading/trailing
+  hyphens are rejected on every label, and `--` at label positions 3–4 is
+  rejected unless the label is a valid `xn--` punycode A-label that round-trips
+  through Java IDN (`IDN/toASCII`, STD3 rules, no unassigned code points) and
+  stays within 1–63 ASCII octets. Hyphenated labels outside those reserved
+  positions remain valid.
 - **Paths are dot-segment normalized per RFC 3986.** `.` and `..` segments are
   removed before requests and origin comparison (for example `/a/../b` becomes
   `/b`); fragment-only redirects return the current 3xx response without
   another request.
 - **Methods:** GET and HEAD are the intended methods; no request-body
   upload API. Redirect handling switches non-GET/HEAD methods to GET on 303
-  and on 301/302 as browsers do.
+  and on 301/302 as browsers do; GET and HEAD methods remain stable across
+  301/302/303/307/308, and `resolve-redirects` applies the GET fallback for
+  405/501 only to the current hop.
+- **Custom host/CIDR policy hooks.** `:allowed-hosts` / `:blocked-hosts`
+  match exact hostnames or dot-boundary subdomain suffixes after lowercase
+  ASCII/punycode normalization; `:allowed-cidrs` / `:blocked-cidrs` accept
+  IPv4/IPv6 literals and CIDRs. Block rules always win; non-empty allowlists
+  restrict allowed hosts/addresses and can explicitly permit otherwise blocked
+  private or transition ranges (6to4, Teredo, NAT64). `:allow-loopback?` and
+  `:allow-addresses` retain their test-only behavior when no custom block rule
+  applies.
+- **Header and redirect `Location` hygiene.** Custom header values and response
+  `Location` header values containing CR, LF, NUL, or other ASCII controls
+  (`0x00`–`0x1F`, `0x7F`) are rejected fail-closed (`:ssrf/invalid-header` /
+  `:ssrf/bad-redirect`) without throwing. Empty or whitespace-only `Location`
+  headers fail closed with `:ssrf/bad-redirect`; protocol-relative `Location`
+  values resolve against the current hop URL and pass through the full scheme,
+  host, IP/CIDR, redirect-cap, loop and cross-origin header-stripping checks.
 - **No proxy configuration.** No environment/system proxy is used (the HC5
   client is built without `useSystemProperties`).
 - **No automatic redirect-following by HC5** and no cookie store or auth
   cache (both disabled).
-- **Bodies** are decoded as UTF-8 and capped at `:max-response-bytes`;
-  binary bodies are returned as decoded text. Header names in results are
-  lower-cased; duplicate headers are joined with `", "`.
-- **Java 21+** is required (virtual-thread executor). The code uses JDK 21
-  APIs (`Executors/newVirtualThreadPerTaskExecutor`).
+- **Bodies** are decoded as UTF-8 by default and capped at
+  `:max-response-bytes`; use `:as :bytes` for a raw `byte[]`. Header names in
+  results are lower-cased; duplicate headers are joined with `", "`.
+- **Java 17+** is supported. On JDK 21+, the default `:executor` uses per-task
+  virtual threads (`Executors/newVirtualThreadPerTaskExecutor`); on JDK 17–20
+  it falls back to a bounded daemon-thread `ThreadPoolExecutor`. Supply
+  `:executor` to `make-client` to run hops on a caller-owned
+  `java.util.concurrent.Executor`.
 - **No cross-hop DNS cache.** Each hop resolves exactly once, inside the
   connect-time `DnsResolver`; there is no pre-connect lookup. Within a single
   hop the validated answer is reused for a HEAD → GET fallback. Inject

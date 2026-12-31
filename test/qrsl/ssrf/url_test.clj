@@ -131,6 +131,11 @@
                  (apply str (repeat 2049 "a"))
                  "/pa th"
                  "/pa	th"
+                 "/ok\r\nX: y"
+                 "/ok\u0000"
+                 "/ok\u0001"
+                 "/ok\u001f"
+                 "/ok\u007f"
                  "http://evil.example\\@good.example/"
                  "http://[::1"]]
       (let [r (url/resolve-location base loc)]
@@ -164,6 +169,54 @@
     (is (true? (:ok? r)) (pr-str r))
     (is (= "foo-bar.example" (get-in r [:url :host])))
     (is (= "http://foo-bar.example/" (get-in r [:url :href])))))
+
+(deftest hostname-hyphen-and-punycode-test
+  (testing "leading/trailing hyphens and non-xn-- double hyphens are rejected"
+    (doseq [u ["http://-example.test/"
+               "http://example-.test/"
+               "http://-xn--bcher-kva.test/"
+               "http://xn--bcher-kva-.test/"
+               "http://ab--cd.example/"
+               "http://foo.ab--cd.example/"
+               "http://xn--a.example/"
+               "http://xn--0.example/"]]
+      (let [r (url/parse-url u)]
+        (is (false? (:ok? r)) (pr-str u))
+        (is (= :ssrf/invalid-host (get-in r [:error :code])) (pr-str [u r])))))
+  (testing "valid punycode labels continue to parse"
+    (let [r (url/parse-url "http://xn--bcher-kva.example/path")]
+      (is (true? (:ok? r)) (pr-str r))
+      (is (= "xn--bcher-kva.example" (get-in r [:url :host])))
+      (is (= "http://xn--bcher-kva.example/path" (get-in r [:url :href])))))
+  (testing "hyphens outside reserved label positions remain valid"
+    (doseq [u ["http://a-b.example/"
+               "http://a--b.example/"
+               "http://foo-bar-baz.example/"]]
+      (is (true? (:ok? (url/parse-url u))) (pr-str u))))
+  (testing "redirect Locations with invalid hyphen/punycode hosts fail closed"
+    (let [base (parsed "http://example.com/a/b")]
+      (doseq [loc ["http://-example.test/x"
+                   "http://ab--cd.example/x"
+                   "http://xn--a.example/x"]]
+        (let [r (url/resolve-location base loc)]
+          (is (false? (:ok? r)) (pr-str loc))
+          (is (= :ssrf/invalid-host (get-in r [:error :code])) (pr-str [loc r])))))))
+
+(deftest hostname-dot-edge-case-test
+  (doseq [u ["http://.example/"
+             "http://example./"
+             "http://example..com/"
+             "http://foo..bar/"
+             "http://example.com../"
+             "http://127.0.0.1./"]]
+    (let [r (url/parse-url u)]
+      (is (false? (:ok? r)) (pr-str u))
+      (is (= :ssrf/invalid-host (get-in r [:error :code])) (pr-str [u r]))))
+  (let [base (parsed "http://example.com/a/b")]
+    (doseq [loc ["http://example./x" "http://.example/x" "http://foo..bar/x"]]
+      (let [r (url/resolve-location base loc)]
+        (is (false? (:ok? r)) (pr-str loc))
+        (is (= :ssrf/invalid-host (get-in r [:error :code])) (pr-str [loc r]))))))
 
 (deftest whitespace-validation-order-test
   (testing "parse-url validates raw input without trimming"

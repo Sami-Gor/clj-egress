@@ -18,7 +18,11 @@
   (:require [qrsl.ssrf.client :as client]))
 
 (defn make-client
-  "Create an SSRF-safe client. See `qrsl.ssrf.client/make-client` for options."
+  "Create an SSRF-safe client. See `qrsl.ssrf.client/make-client` for options,
+  including an optional caller-owned `:executor` (otherwise a JDK 21+
+  virtual-thread executor or JDK 17+ bounded daemon pool is created) and
+  instance-level custom policies (`:allowed-hosts`, `:blocked-hosts`,
+  `:allowed-cidrs`, `:blocked-cidrs`)."
   ([] (client/make-client))
   ([opts] (client/make-client opts)))
 
@@ -46,6 +50,13 @@
 
   `(request client \"https://example.com/\")` or
   `(request client \"https://example.com/\" {:method :head ...})`.
+  Body-read protections can be enabled with `:body-timeout-ms` (deadline after
+  response headers) and `:min-body-bytes-per-sec` (minimum average throughput
+  floor after a short grace period), configured on the client or per call.
+  Use `:as :bytes` for a raw `byte[]` body (default `:string`),
+  `:content-types` to restrict allowed response media types, and `:idn? true`
+  for opt-in UTS #46 IDN punycode host normalization (default rejects
+  non-ASCII hosts).
   Returns a structured result map; never throws for network, DNS, validation
   or timeout failures."
   ([client opts-or-url] (client/request client opts-or-url))

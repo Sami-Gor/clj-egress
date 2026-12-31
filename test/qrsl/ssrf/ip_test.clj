@@ -148,3 +148,32 @@
   (is (false? (ip/blocked-address-bytes? (ip/address-bytes "2606:4700:4700::1111"))))
   (is (true? (ip/blocked-address-bytes? (byte-array 3))))
   (is (true? (ip/blocked-address-bytes? nil))))
+
+(deftest custom-cidr-policy-test
+  (testing "IPv4 literals and CIDR ranges parse and match boundaries"
+    (let [c (ip/parse-cidr "192.0.2.10/32")
+          net (ip/parse-cidr "10.0.0.0/8")
+          lit (ip/parse-cidr "8.8.8.8")]
+      (is (= 4 (:version c)))
+      (is (true? (ip/cidr-matches-bytes? c (ip/address-bytes "192.0.2.10"))))
+      (is (false? (ip/cidr-matches-bytes? c (ip/address-bytes "192.0.2.11"))))
+      (is (true? (ip/cidr-matches-bytes? net (ip/address-bytes "10.255.0.1"))))
+      (is (false? (ip/cidr-matches-bytes? net (ip/address-bytes "11.0.0.1"))))
+      (is (true? (ip/cidr-matches-bytes? lit (ip/address-bytes "8.8.8.8"))))))
+  (testing "IPv6 literals and CIDR ranges parse and match"
+    (let [c (ip/parse-cidr "2001:db8::/48")
+          lit (ip/parse-cidr "2001:db8::1")]
+      (is (= 6 (:version c)))
+      (is (true? (ip/cidr-matches-bytes? c (ip/address-bytes "2001:db8:0:1::1"))))
+      (is (false? (ip/cidr-matches-bytes? c (ip/address-bytes "2001:db8:1::1"))))
+      (is (true? (ip/cidr-matches-bytes? lit (ip/address-bytes "2001:db8::1"))))))
+  (testing "zero-prefix and full-prefix boundaries"
+    (is (true? (ip/cidr-matches-bytes? (ip/parse-cidr "0.0.0.0/0")
+                                       (ip/address-bytes "8.8.8.8"))))
+    (is (true? (ip/cidr-matches-bytes? (ip/parse-cidr "::/0")
+                                       (ip/address-bytes "2606:4700::1")))))
+  (testing "invalid CIDR entries fail closed"
+    (doseq [s ["not-a-cidr" "" "10.0.0.0/33" "10.0.0.0/-1" "10.0.0.0/abc"
+               "10.0.0.0/24/1" "2001:db8::/129" "2001:db8::%eth0/64"
+               " 10.0.0.0/8" "10.0.0.0/8 " "999.1.1.1/24" nil 42]]
+      (is (nil? (ip/parse-cidr s)) (pr-str s)))))
