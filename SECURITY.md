@@ -17,7 +17,7 @@ at risk.
 
 ### What to include
 
-- Affected version, tag, or commit (`0.1.x` / `main`), and your environment
+- Affected version, tag, or commit (`0.2.x` / `main`), and your environment
   (JDK, Clojure, Apache HttpClient 5 version).
 - A minimal reproducible payload or code snippet, plus what you expected versus
   what happened.
@@ -38,7 +38,7 @@ at risk.
 
 | Version | Supported |
 |---|---|
-| Latest `0.x` release line (currently `0.1.x`) | Yes |
+| Latest `0.x` release line (currently `0.2.x`) | Yes |
 | Older `0.x` releases, snapshots, and commits | No |
 
 Only the latest `0.x` release line receives security fixes. Fixes are developed
@@ -52,13 +52,15 @@ redirect policy, header stripping, resource bounds, or total/structured error
 handling).
 
 Out of scope:
-- Documented v0.1 limitations in the README (for example ASCII-only URLs,
-  GET/HEAD only, UTF-8 body decoding, Java 21+ requirement, no proxy support).
+- Documented limitations in the README (for example IDN hostname support being
+  opt-in via `:idn?` / `:allow-idn?`, with `:idn?` defaulting to `false` and
+  non-ASCII paths still rejected; GET/HEAD-only methods; and no proxy support).
 - Vulnerabilities in third-party dependencies (Apache HttpClient 5, Clojure,
   SLF4J). Report those upstream, but tell us if they affect `clj-egress`.
-- Findings that require network-level controls the library explicitly says it
-  does not replace (egress firewall, network segmentation, least-privilege
-  credentials).
+- Findings that rely on the absence of network-level controls that the library
+  explicitly says it does not replace. `clj-egress` is a client-side
+  defense-in-depth layer, not a substitute for an egress firewall, network
+  segmentation, or least-privilege credentials.
 - Reports about the example/demo code that do not affect the library.
 
 ## Response process and timeframe

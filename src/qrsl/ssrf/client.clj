@@ -76,7 +76,8 @@
 
 (def ^:private redirect-statuses #{301 302 303 307 308})
 
-(def ^:private http1-max-header-count 100)
+;; Conservative HTTP/1.1 response limits enforced by HttpClient's Http1Config.
+(def ^:private http1-max-header-count 200)
 (def ^:private http1-max-line-length 8192)
 
 (def ^:private allowed-call-options
@@ -754,8 +755,10 @@
   Returns `{:ok? true :headers {lowercase-name string-value}}` or
   `{:ok? false :error {:code :ssrf/invalid-header …}}`. Header names must be
   RFC 9110 tokens (no leading/trailing whitespace); values must be strings
-  without ASCII control characters. Forbidden framing/routing headers are
-  dropped after validation."
+  without ASCII control characters. Caller-supplied framing/routing headers
+  managed by the client (for example Host, Connection, Content-Length,
+  Transfer-Encoding and TE) are rejected with `:ssrf/invalid-header` before
+  any request reaches HttpClient."
   [headers]
   (cond
     (nil? headers)
@@ -777,11 +780,17 @@
       (if bad
         (opt-error :ssrf/invalid-header
                    (str "invalid header name or value: " (pr-str (first bad))))
-        {:ok? true
-         :headers (into {}
-                        (comp (map (fn [[k v]] [(lower-case (header-name k)) v]))
-                              (remove (fn [[k _]] (contains? forbidden-request-headers k))))
-                        entries)}))))
+        (let [normalized (into {}
+                               (map (fn [[k v]] [(lower-case (header-name k)) v]))
+                               entries)
+              forbidden (some (fn [[k _]]
+                                (when (contains? forbidden-request-headers k) k))
+                              normalized)]
+          (if forbidden
+            (opt-error :ssrf/invalid-header
+                       (str "forbidden request header " (pr-str forbidden)
+                            ": managed by clj-egress and may not be set by callers"))
+            {:ok? true :headers normalized}))))))
 
 (defn- normalize-method
   "Allowlist the HTTP method to GET or HEAD (keywords or strings).
@@ -944,10 +953,14 @@
 (defn- resolve-location-with-idn [cur location idn?]
   (if-not idn?
     (url/resolve-location cur location)
-    (let [prep (normalize-idn-url location)]
-      (if (:ok? prep)
-        (url/resolve-location cur (:value prep))
-        prep))))
+    (if (and (string? location) (> (count location) url/max-location-length))
+      ;; Let the strict resolver reject over-long Location values without
+      ;; running IDN regex normalization first.
+      (url/resolve-location cur location)
+      (let [prep (normalize-idn-url location)]
+        (if (:ok? prep)
+          (url/resolve-location cur (:value prep))
+          prep)))))
 
 (defn- headers->map [headers]
   (reduce (fn [m ^Header h]
@@ -1192,6 +1205,12 @@
         blocked-info (when (and blk (= (:host blk) (canonical-host-key host))) blk)
         unknown-host? (some #(instance? UnknownHostException %) chain)
         socket-timeout? (some #(instance? SocketTimeoutException %) chain)
+        header-limit? (some (fn [^Throwable c]
+                              (let [m (.getMessage c)]
+                                (when (string? m)
+                                  (or (re-find #"(?i)Maximum header count" m)
+                                      (re-find #"(?i)Maximum line length" m)))))
+                            chain)
         message (when-let [^Throwable root (first chain)]
                   (.getMessage root))
         budget-limited? (>= (long hop-deadline) (long budget-deadline))]
@@ -1214,6 +1233,11 @@
 
       (and message (str/includes? message "blocked non-public destination"))
       {:code :ssrf/blocked-ip :message message}
+
+      header-limit?
+      {:code :ssrf/connection-failed
+       :message (str "response header limit exceeded: "
+                     (or message "HTTP/1.1 header or line limit exceeded"))}
 
       :else
       {:code :ssrf/connection-failed
@@ -1484,12 +1508,19 @@
           (let [e (:error checked)]
             (error-result (:code e) (:message e) [] nil {}))
           (let [call-opts (:call-opts checked)
+                length-error (url/check-url-length (:url call-opts))
                 idn? (boolean (:idn? call-opts))
-                parsed-res (if idn?
+                parsed-res (cond
+                             length-error
+                             length-error
+
+                             idn?
                              (let [prep (normalize-idn-url (:url call-opts))]
                                (if (:ok? prep)
                                  (url/parse-url (:value prep))
                                  prep))
+
+                             :else
                              (url/parse-url (:url call-opts)))]
             (if-not (:ok? parsed-res)
               (error-result (get-in parsed-res [:error :code])

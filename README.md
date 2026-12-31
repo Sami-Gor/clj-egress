@@ -35,7 +35,7 @@ At connection time, a custom Apache HttpClient 5 DnsResolver validates every add
 See [docs/attack-walkthrough.md](docs/attack-walkthrough.md) for step-by-step SSRF attack scenarios and the exact fail-closed results.
 
 **Project:** Public source at https://github.com/Sami-Gor/clj-egress.
-**Artifact:** `io.github.sami-gor/clj-egress` · **Root namespace:** `qrsl.ssrf` · **Runtime:** Clojure 1.12.8, JDK 21+ (virtual threads), Apache HttpClient 5.6.6.
+**Artifact:** `io.github.sami-gor/clj-egress` · **Root namespace:** `qrsl.ssrf` · **Runtime:** Clojure 1.12.8, Java 17+ (virtual threads on JDK 21+; bounded daemon-thread fallback on JDK 17–20), Apache HttpClient 5.6.6.
 
 ---
 
@@ -43,18 +43,18 @@ See [docs/attack-walkthrough.md](docs/attack-walkthrough.md) for step-by-step SS
 
 ### Add the dependency
 
-`clj-egress` is published on Clojars as `io.github.sami-gor/clj-egress` `0.1.0`.
+`clj-egress` is published on Clojars as `io.github.sami-gor/clj-egress` `0.2.0`.
 
 deps.edn:
 
 ```clojure
-{:deps {io.github.sami-gor/clj-egress {:mvn/version "0.1.0"}}}
+{:deps {io.github.sami-gor/clj-egress {:mvn/version "0.2.0"}}}
 ```
 
 Leiningen/Boot:
 
 ```clojure
-[io.github.sami-gor/clj-egress "0.1.0"]
+[io.github.sami-gor/clj-egress "0.2.0"]
 ```
 
 To build from source instead, see [Building and packaging](#building-and-packaging).
@@ -128,12 +128,12 @@ the SLF4J 2.0.19 override with `slf4j-nop` 2.0.19.
 
 ## Building and packaging
 
-Requires the Clojure CLI and JDK 21+.
+Requires the Clojure CLI and Java 17+ (virtual threads on JDK 21+; bounded daemon-thread fallback on JDK 17–20).
 
 ```bash
 clojure -T:build clean    # delete target/
-clojure -T:build jar      # build target/clj-egress-0.1.0.jar (+ pom.xml)
-clojure -T:build install  # install io.github.sami-gor/clj-egress 0.1.0 into ~/.m2
+clojure -T:build jar      # build target/clj-egress-0.2.0.jar (+ pom.xml)
+clojure -T:build install  # install io.github.sami-gor/clj-egress 0.2.0 into ~/.m2
 ```
 
 `jar` writes the generated POM to
@@ -182,7 +182,7 @@ credentials. It is designed to close these gaps:
 | Resolver bypass (`HttpHost.getAddress()` / IP literals) | Post-connect peer IP read from `HttpClientContext → EndpointDetails → getRemoteAddress` and re-checked against the blocklist |
 | Redirect to internal target / non-HTTP scheme / loop | Redirects are never handled by HttpClient; manual hop-by-hop loop validates scheme, host and target before connecting |
 | Credential leakage on cross-origin redirect | `Authorization`, `Cookie`, `Proxy-Authorization` stripped when scheme/host/port changes |
-| Slow or oversized responses | Wall-clock budget, per-hop connect/response timeouts, response-byte cap, request cancellation on expiry |
+| Slow or oversized responses | Wall-clock budget, per-hop connect/response timeouts, response-byte cap, request cancellation on expiry, HTTP/1.1 response header-count (200) and line-length (8192-byte) limits |
 | Exception leakage | Structured result maps; network/DNS/validation/timeout failures do not throw |
 
 ---
@@ -317,18 +317,19 @@ remain usable. Idempotent; returns true.
 | `:ssrf/blocked-host` | Hostname is blocked by `:blocked-hosts` or not in a non-empty `:allowed-hosts` allowlist |
 | `:ssrf/peer-blocked-ip` | Post-connect peer address failed the blocklist/CIDR policy |
 | `:ssrf/dns-failure` | DNS returned empty/unusable answers or failed |
-| `:ssrf/invalid-url` | Not a parsable absolute http/https URL |
+| `:ssrf/invalid-url` | Not a parsable absolute http/https URL, or longer than 8192 characters |
 | `:ssrf/unsupported-scheme` | Scheme (initial or redirect `Location`) is not `http`/`https` |
 | `:ssrf/credentials-in-url` | URL carries `user:pass@` or `user@` |
 | `:ssrf/invalid-host` | Malformed host / IPv6 literal / unbracketed IPv6 |
 | `:ssrf/invalid-port` | Port outside 1–65535 or non-numeric |
+| `:ssrf/invalid-header` | Invalid header name/value, non-map `:headers`, or caller-supplied client-managed header (e.g. `Host`, `Connection`, `Content-Length`, `Transfer-Encoding`, `TE`) |
 | `:ssrf/content-type-not-allowed` | Response `Content-Type` is missing or not in the configured `:content-types` allowlist |
-| `:ssrf/bad-redirect` | Malformed, empty/whitespace-only, control-character, or over-long `Location` |
+| `:ssrf/bad-redirect` | Malformed, empty/whitespace-only, control-character, or over-long (>2048 characters) `Location` |
 | `:ssrf/too-many-redirects` | Redirect cap exceeded |
 | `:ssrf/redirect-loop` | A URL was revisited |
 | `:ssrf/budget-exhausted` | Total budget expired (request cancelled) |
 | `:ssrf/timeout` | A single hop timed out before the overall budget |
-| `:ssrf/connection-failed` | Connection error that was not a block/timeout |
+| `:ssrf/connection-failed` | Connection/response-header parsing error that was not a block/timeout, including HTTP/1.1 header-count or line-length limit violations |
 
 Every error map includes `:code`, `:message`, and `:hop` (1-based). Failures
 attributed to a specific hop or URL also include `:url` and `:host`;
@@ -411,13 +412,17 @@ $ clojure -M:test
 
 Running tests in #{"test"}
 
+Testing qrsl.ssrf.client-lifecycle-test
+
 Testing qrsl.ssrf.ip-test
 
 Testing qrsl.ssrf.rebinding-test
 
 Testing qrsl.ssrf.ssrf-test
 
-Ran 42 tests containing 714 assertions.
+Testing qrsl.ssrf.url-test
+
+Ran 78 tests containing 1443 assertions.
 0 failures, 0 errors.
 ```
 
@@ -500,7 +505,7 @@ $ clojure -M -e '(require (quote [qrsl.ssrf.core :as ssrf])) ... (ssrf/request c
 
 ---
 
-## Limitations (v0.1)
+## Limitations (v0.2)
 
 - **Hostnames are ASCII RFC 1123 by default; IDN is opt-in.** With `:idn?`
   false (default), non-ASCII hosts and non-ASCII paths are rejected
@@ -545,10 +550,25 @@ $ clojure -M -e '(require (quote [qrsl.ssrf.core :as ssrf])) ... (ssrf/request c
 - **Header and redirect `Location` hygiene.** Custom header values and response
   `Location` header values containing CR, LF, NUL, or other ASCII controls
   (`0x00`–`0x1F`, `0x7F`) are rejected fail-closed (`:ssrf/invalid-header` /
-  `:ssrf/bad-redirect`) without throwing. Empty or whitespace-only `Location`
-  headers fail closed with `:ssrf/bad-redirect`; protocol-relative `Location`
-  values resolve against the current hop URL and pass through the full scheme,
-  host, IP/CIDR, redirect-cap, loop and cross-origin header-stripping checks.
+  `:ssrf/bad-redirect`) without throwing. Caller-supplied framing/routing
+  headers managed by the client — `Host`, `Connection`, `Content-Length`,
+  `Transfer-Encoding`, `TE`, `Accept-Encoding`, `Upgrade`, `Proxy-Connection`,
+  and `Trailer` — are rejected case-insensitively with
+  `:ssrf/invalid-header` before the request reaches Apache HttpClient, so
+  callers cannot override the client's `Accept-Encoding: identity` or
+  `Connection: close`. Empty or whitespace-only `Location` headers fail closed
+  with `:ssrf/bad-redirect`; protocol-relative `Location` values resolve
+  against the current hop URL and pass through the full scheme, host, IP/CIDR,
+  redirect-cap, loop and cross-origin header-stripping checks.
+- **URL length caps.** Initial URLs longer than 8192 characters are rejected
+  fail-closed with `:ssrf/invalid-url` before regex or IDN normalization.
+  Redirect `Location` values longer than 2048 characters fail closed with
+  `:ssrf/bad-redirect`.
+- **HTTP/1.1 response header limits.** The connection factory configures
+  `Http1Config` with `maxHeaderCount` 200 and `maxLineLength` 8192 so hostile
+  servers cannot exhaust memory with excessive or oversized response headers.
+  Violations fail closed as a structured `:ssrf/connection-failed` error map
+  with a clear message (never thrown).
 - **No proxy configuration.** No environment/system proxy is used (the HC5
   client is built without `useSystemProperties`).
 - **No automatic redirect-following by HC5** and no cookie store or auth
