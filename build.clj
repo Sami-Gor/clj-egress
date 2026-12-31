@@ -19,24 +19,20 @@
   (println "Cleaned target/"))
 
 (defn jar
-  "Write pom.xml (MIT license + SCM metadata), copy sources and build the JAR."
+  "Write pom.xml from pom-template.xml (project URL, developers, MIT license
+  and SCM metadata), copy sources and build the JAR."
   [_]
   (clean nil)
   (b/write-pom {:class-dir class-dir
+                :src-pom "pom-template.xml"
                 :lib lib
                 :version version
                 :basis @basis
-                :src-dirs ["src"]
+                :repos {}
                 :scm {:url scm-url
                       :connection (str "scm:git:" scm-url ".git")
                       :developerConnection (str "scm:git:ssh://git@github.com/Sami-Gor/clj-egress.git")
-                      :tag (str "v" version)}
-                :pom-data [[:description "SSRF-safe HTTP client for Clojure (JVM)"]
-                           [:licenses
-                            [:license
-                             [:name "MIT License"]
-                             [:url "https://opensource.org/licenses/MIT"]
-                             [:distribution "repo"]]]]})
+                      :tag (str "v" version)}})
   (b/copy-dir {:src-dirs ["src"]
                :target-dir class-dir})
   ;; MIT requires the license notice to accompany copies of the software.

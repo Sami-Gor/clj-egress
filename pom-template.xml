@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <packaging>jar</packaging>
+  <groupId>io.github.sami-gor</groupId>
+  <artifactId>clj-egress</artifactId>
+  <version>0.0.0</version>
+  <name>clj-egress</name>
+  <description>SSRF-safe HTTP client for Clojure (JVM)</description>
+  <url>https://github.com/Sami-Gor/clj-egress</url>
+  <developers>
+    <developer>
+      <id>sami-gor</id>
+      <name>Sami-Gor</name>
+      <url>https://github.com/Sami-Gor</url>
+    </developer>
+  </developers>
+  <licenses>
+    <license>
+      <name>MIT License</name>
+      <url>https://opensource.org/licenses/MIT</url>
+      <distribution>repo</distribution>
+    </license>
+  </licenses>
+  <dependencies/>
+  <scm/>
+</project>

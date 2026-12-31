@@ -137,8 +137,9 @@ clojure -T:build install  # install io.github.sami-gor/clj-egress 0.2.0 into ~/.
 ```
 
 `jar` writes the generated POM to
-`target/classes/META-INF/maven/io.github.sami-gor/clj-egress/pom.xml` with MIT license
-metadata and SCM URL `https://github.com/Sami-Gor/clj-egress`. Its only runtime
+`target/classes/META-INF/maven/io.github.sami-gor/clj-egress/pom.xml` with project URL,
+developer, MIT license, and SCM metadata (`https://github.com/Sami-Gor/clj-egress`).
+Its only runtime
 dependencies are `org.clojure/clojure` and
 `org.apache.httpcomponents.client5/httpclient5` (no SLF4J binding is declared
 or bundled). The CI workflow at `.github/workflows/ci.yml` runs clj-kondo, the

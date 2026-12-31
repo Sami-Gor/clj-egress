@@ -107,7 +107,12 @@ jobs:
                       ('org.apache.httpcomponents.client5', 'httpclient5')]
           assert sorted(deps) == sorted(expected), f"unexpected POM dependencies: {deps}"
           assert not any('slf4j' in a for _, a in deps), f"SLF4J binding leaked into POM: {deps}"
-          print("POM runtime dependencies verified (no SLF4J binding):", deps)
+          assert root.findtext('m:url', namespaces=ns) == 'https://github.com/Sami-Gor/clj-egress', 'missing POM project URL'
+          developers = root.findall('m:developers/m:developer', ns)
+          assert developers and all((d.findtext('m:name', namespaces=ns) or '').strip() for d in developers), f"missing POM developer metadata: {[ET.tostring(d, encoding='unicode') for d in developers]}"
+          assert root.find('m:build/m:sourceDirectory', ns) is None, 'unexpected sourceDirectory in POM'
+          assert root.find('m:repositories', ns) is None, 'unexpected repositories block in POM'
+          print("POM runtime dependencies and metadata verified (no SLF4J binding, URL/developers present, no sourceDirectory/repositories):", deps)
           PY
           echo "JAR (including META-INF/LICENSE) and pom.xml verified"
 
