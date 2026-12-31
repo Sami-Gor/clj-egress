@@ -22,7 +22,7 @@
             [qrsl.ssrf.ip :as ip]
             [qrsl.ssrf.url :as url])
   (:import (java.io ByteArrayOutputStream IOException InputStream)
-           (java.net IDN InetAddress InetSocketAddress SocketTimeoutException
+           (java.net IDN InetAddress InetSocketAddress Socket SocketTimeoutException
                      UnknownHostException URI)
            (java.nio.charset StandardCharsets)
            (java.util Locale)
@@ -42,9 +42,12 @@
            (org.apache.hc.client5.http.protocol HttpClientContext)
            (org.apache.hc.core5.http ClassicHttpRequest ClassicHttpResponse
                                     ConnectionReuseStrategy EndpointDetails
-                                    HttpEntity Header HttpMessage)
+                                    HttpConnection HttpEntity Header HttpMessage)
            (org.apache.hc.core5.http.config Http1Config)
-           (org.apache.hc.core5.http.io EofSensorInputStream HttpClientResponseHandler SocketConfig)
+           (org.apache.hc.core5.http.io EofSensorInputStream
+                                        HttpConnectionFactory
+                                        HttpClientResponseHandler SocketConfig)
+           (org.apache.hc.core5.http.io.entity ByteArrayEntity)
            (org.apache.hc.core5.http.protocol HttpContext)
            (org.apache.hc.core5.util Timeout)))
 
@@ -62,6 +65,7 @@
    :content-types nil
    :idn? false
    :max-response-bytes 65536
+   :max-request-bytes 1048576
    :max-connections 16
    :executor nil
    :user-agent "qrsl-ssrf/0.1"
@@ -72,9 +76,13 @@
    :allowed-hosts nil
    :blocked-hosts nil
    :allowed-cidrs nil
-   :blocked-cidrs nil})
+   :blocked-cidrs nil
+   :allowed-methods #{:get :head}})
 
 (def ^:private redirect-statuses #{301 302 303 307 308})
+
+(def ^:private supported-methods #{:get :head :post})
+(def ^:private body-methods #{"POST"})
 
 ;; Conservative HTTP/1.1 response limits enforced by HttpClient's Http1Config.
 (def ^:private http1-max-header-count 200)
@@ -85,14 +93,15 @@
   (`:allow-loopback?`, `:allow-addresses`, `:resolver`, ...) are intentionally
   not per-call overridable."
   #{:url :method :headers :max-redirects :budget-ms :max-response-bytes
-    :hop-timeout-ms :body-timeout-ms :min-body-bytes-per-sec
-    :as :content-types :idn? :allow-idn? :follow-redirects?})
+    :max-request-bytes :body :hop-timeout-ms :body-timeout-ms
+    :min-body-bytes-per-sec :as :content-types :idn? :allow-idn?
+    :follow-redirects?})
 
 (def ^:private forbidden-request-headers
   "Headers the caller may not override: framing, routing and compression
   negotiation are owned by the client."
   #{"host" "content-length" "connection" "transfer-encoding" "upgrade"
-    "proxy-connection" "te" "trailer" "accept-encoding"})
+    "proxy-connection" "te" "trailer" "accept-encoding" "expect"})
 
 (def ^:private header-name-re
   "RFC 9110 token for header field names (no whitespace allowed)."
@@ -169,6 +178,22 @@
     {:ok? true :value v}
     (invalid-option (str k " must be a boolean"))))
 
+(defn- check-allowed-methods [v]
+  (if-not (and (coll? v) (not (map? v)))
+    (invalid-option ":allowed-methods must be a non-empty collection of supported methods (:get, :head, :post)")
+    (let [items (vec v)]
+      (cond
+        (empty? items)
+        (invalid-option ":allowed-methods must not be empty")
+
+        (some #(not (contains? supported-methods %)) items)
+        (invalid-option (str ":allowed-methods contains unsupported method(s): "
+                             (pr-str (remove #(contains? supported-methods %) items))
+                             " (supported: :get, :head, :post)"))
+
+        :else
+        {:ok? true :value (set items)}))))
+
 (defn- check-idn-option
   "Validate :idn? (or its :allow-idn? alias) against `base`; both must be
   booleans when supplied and must agree if both are present."
@@ -219,6 +244,42 @@
                     items))
         (invalid-option ":content-types must be a non-empty collection of non-blank strings or nil")
         {:ok? true :value (set (map normalize-media-type items))}))))
+
+(defn- normalize-request-body
+  "Validate and snapshot a per-call request body. Only strings (encoded as
+  UTF-8) and byte arrays (copied) are supported; streams and other types fail
+  closed with :ssrf/invalid-option. Enforces `max-bytes` on the encoded byte
+  length and returns {:ok? true :value byte[]|nil} or a structured error map."
+  [raw max-bytes]
+  (cond
+    (nil? raw)
+    {:ok? true :value nil}
+
+    (string? raw)
+    (let [b (.getBytes ^String raw StandardCharsets/UTF_8)
+          size (alength ^bytes b)]
+      (if (> size (long max-bytes))
+        {:ok? false
+         :error {:code :ssrf/request-body-too-large
+                 :message (str "request body exceeds :max-request-bytes ("
+                               size " > " max-bytes " bytes)")
+                 :limit max-bytes
+                 :size size}}
+        {:ok? true :value b}))
+
+    (bytes? raw)
+    (let [size (alength ^bytes raw)]
+      (if (> size (long max-bytes))
+        {:ok? false
+         :error {:code :ssrf/request-body-too-large
+                 :message (str "request body exceeds :max-request-bytes ("
+                               size " > " max-bytes " bytes)")
+                 :limit max-bytes
+                 :size size}}
+        {:ok? true :value (aclone ^bytes raw)}))
+
+    :else
+    (invalid-option "request :body must be a string or byte[] (streams are not supported)")))
 
 (def ^:private policy-option-aliases
   {:allowed-hosts [:allowed-hosts :allow-hosts :allowed-hostnames :host-allowlist]
@@ -495,6 +556,21 @@
   (reify ConnectionReuseStrategy
     (keepAlive [_ _request _response _context] false)))
 
+(defn- peer-validating-connection-factory
+  "Wrap an HttpConnectionFactory so createConnection(Socket) validates the
+  connected socket's peer address before HC5 creates the managed connection.
+  This runs before any request bytes (including request bodies) are written;
+  the response-handler peer check remains as a second layer."
+  ^HttpConnectionFactory [^HttpConnectionFactory delegate opts]
+  (reify HttpConnectionFactory
+    (^HttpConnection createConnection [_ ^Socket socket]
+      (when-let [^InetAddress addr (when socket (.getInetAddress socket))]
+        (when (address-blocked? addr opts)
+          (throw (IOException.
+                  (str "blocked non-public destination "
+                       (.getHostAddress addr))))))
+      (cast HttpConnection (.createConnection delegate socket)))))
+
 (defn- daemon-thread-factory
   "ThreadFactory creating numbered daemon threads for the fallback pool."
   []
@@ -558,6 +634,14 @@
                                media types (case-insensitive, parameters ignored)
     :idn?                      false  enable UTS #46/IDN punycode host
                                normalization (alias :allow-idn?)
+    :allowed-methods           #{:get :head}
+                               instance-level method allowlist. Supported
+                               methods are :get, :head and :post; :post must be
+                               explicitly enabled before POST requests or
+                               per-call :body values are accepted.
+    :max-request-bytes         1048576  hard cap for materialized request
+                               bodies (strings or byte[] only); request-body
+                               values are snapshotted before any network I/O
     :allowed-hosts             nil    optional collection of allowed hostname
                                patterns (exact or `.suffix` subdomain matches)
     :blocked-hosts             nil    optional collection of blocked hostname
@@ -587,6 +671,9 @@
      (throw (ex-info "options must be a map"
                      {:type ::invalid-option :code :ssrf/invalid-option})))
    (let [user-opts (or opts {})
+         _ (when (contains? user-opts :body)
+             (throw (ex-info ":body is only accepted per request, not on make-client"
+                             {:type ::invalid-option :code :ssrf/invalid-option})))
          merged (merge defaults user-opts)
          budget (require-ok (check-positive-long :budget-ms (:budget-ms merged)))
          hop-timeout (require-ok (check-positive-long :hop-timeout-ms (:hop-timeout-ms merged)))
@@ -596,6 +683,9 @@
          as (require-ok (check-as (:as merged)))
          content-types (require-ok (check-content-types (:content-types merged)))
          idn (require-ok (check-idn-option user-opts false))
+         allowed-methods (require-ok (check-allowed-methods (:allowed-methods merged)))
+         max-request-bytes (require-ok (check-positive-long :max-request-bytes
+                                                           (:max-request-bytes merged)))
          allowed-hosts (require-ok
                         (check-host-policy :allowed-hosts
                                            (require-ok (resolve-policy-option user-opts :allowed-hosts))))
@@ -645,6 +735,8 @@
                      :as as
                      :content-types content-types
                      :idn? idn
+                     :allowed-methods allowed-methods
+                     :max-request-bytes max-request-bytes
                      :allowed-hosts allowed-hosts
                      :blocked-hosts blocked-hosts
                      :allowed-cidrs allowed-cidrs
@@ -673,9 +765,10 @@
                           (.setMaxHeaderCount (int http1-max-header-count))
                           (.setMaxLineLength (int http1-max-line-length))
                           (.build))
-         conn-factory (-> (ManagedHttpClientConnectionFactory/builder)
-                          (.http1Config http1-config)
-                          (.build))
+         base-conn-factory (-> (ManagedHttpClientConnectionFactory/builder)
+                               (.http1Config http1-config)
+                               (.build))
+         conn-factory (peer-validating-connection-factory base-conn-factory opts)
          conn-manager (-> (PoolingHttpClientConnectionManagerBuilder/create)
                           (.setConnectionFactory conn-factory)
                           (.setDnsResolver dns-resolver)
@@ -793,20 +886,35 @@
             {:ok? true :headers normalized}))))))
 
 (defn- normalize-method
-  "Allowlist the HTTP method to GET or HEAD (keywords or strings).
-  Returns {:ok? true :value \"GET\"|\"HEAD\"} or an :ssrf/invalid-method error."
-  [m]
+  "Allowlist the HTTP method against supported methods (:get, :head, :post)
+  and the client's instance-level :allowed-methods set. Accepts keywords or
+  strings. Returns {:ok? true :value \"GET\"|\"HEAD\"|\"POST\"} or an
+  :ssrf/invalid-method error."
+  [allowed-methods m]
   (let [s (cond
             (nil? m) "GET"
             (and (keyword? m) (nil? (namespace m))) (name m)
             (string? m) m
             :else nil)]
     (if (nil? s)
-      (opt-error :ssrf/invalid-method "method must be :get, :head, \"GET\" or \"HEAD\"")
-      (let [u (upper-case s)]
-        (if (contains? #{"GET" "HEAD"} u)
-          {:ok? true :value u}
-          (opt-error :ssrf/invalid-method (str "unsupported method: " (pr-str m))))))))
+      (opt-error :ssrf/invalid-method "method must be :get, :head, or :post")
+      (let [u (upper-case s)
+            kw (case u
+                 "GET" :get
+                 "HEAD" :head
+                 "POST" :post
+                 nil)]
+        (cond
+          (nil? kw)
+          (opt-error :ssrf/invalid-method (str "unsupported method: " (pr-str m)))
+
+          (not (contains? allowed-methods kw))
+          (opt-error :ssrf/invalid-method
+                     (str "method " u " is not enabled; add " kw
+                          " to :allowed-methods"))
+
+          :else
+          {:ok? true :value u})))))
 
 (defn- has-non-ascii? [s]
   (some #(> (int %) 127) s))
@@ -979,9 +1087,13 @@
   (.setHeader ^HttpMessage req "Connection" "close")
   req)
 
-(defn- make-hop-request ^HttpUriRequestBase [^URI uri method headers timeout-ms]
+(defn- make-hop-request ^HttpUriRequestBase [^URI uri method headers timeout-ms ^bytes body-bytes]
   (let [req (HttpUriRequestBase. method uri)]
     (build-request req headers)
+    (when (and (contains? body-methods method) (some? body-bytes))
+      (.setEntity ^HttpUriRequestBase req
+                  (ByteArrayEntity. body-bytes
+                                    (cast org.apache.hc.core5.http.ContentType nil))))
     (.setConfig req (-> (RequestConfig/custom)
                         (.setRedirectsEnabled false)
                         (.setContentCompressionEnabled false)
@@ -1251,7 +1363,7 @@
   per-hop DNS cache (see *hop-resolution-cache*). `hop-deadline` is the
   absolute per-hop deadline (min(budget-deadline, hop start + :hop-timeout-ms)),
   computed once per hop so a HEAD -> GET fallback cannot extend it."
-  [client call-opts cur method headers budget-deadline hop-deadline resolve-only? hop-cache]
+  [client call-opts cur method headers body budget-deadline hop-deadline resolve-only? hop-cache]
   (let [now (System/currentTimeMillis)
         remaining-budget (- (long budget-deadline) now)
         remaining-hop (- (long hop-deadline) now)
@@ -1273,7 +1385,7 @@
             hop-remaining (max 1 remaining-hop)
             timeout-ms (clamp-int-ms (min hop-timeout remaining-budget remaining-hop))
             blocked-info (atom nil)
-            req (make-hop-request (:uri cur) method headers timeout-ms)
+            req (make-hop-request (:uri cur) method headers timeout-ms body)
             ctx (HttpClientContext/create)
             handler (reify HttpClientResponseHandler
                       (handleResponse [_ resp]
@@ -1385,18 +1497,18 @@
   "For `resolve-redirects`, a HEAD that receives 405/501 is retried with GET
   (destination resolution only, body discarded). Both attempts share one
   per-hop DNS cache, so the hop still performs a single DNS resolution."
-  [client call-opts cur method headers budget-deadline resolve-only?]
+  [client call-opts cur method headers body budget-deadline resolve-only?]
   (let [hop-cache (atom {})
         now (System/currentTimeMillis)
         hop-timeout (long (:hop-timeout-ms call-opts))
         hop-deadline (min (long budget-deadline) (saturating-add now hop-timeout))
-        r (execute-hop client call-opts cur method headers budget-deadline hop-deadline
+        r (execute-hop client call-opts cur method headers body budget-deadline hop-deadline
                        resolve-only? hop-cache)]
     (if (and (:ok? r)
              resolve-only?
              (= "HEAD" method)
              (contains? #{405 501} (get-in r [:response :status])))
-      (execute-hop client call-opts cur "GET" headers budget-deadline hop-deadline true hop-cache)
+      (execute-hop client call-opts cur "GET" headers nil budget-deadline hop-deadline true hop-cache)
       r)))
 
 (defn- next-method [status method]
@@ -1438,7 +1550,7 @@
 (defn- validate-call-opts
   "Validate per-call options against the whitelist and return the single
   effective options map used for the rest of the request."
-  [base-opts opts]
+  [base-opts opts mode]
   (cond
     (not (map? opts))
     (invalid-option "options must be a map")
@@ -1458,27 +1570,53 @@
               idn (check-idn-option opts (boolean (:idn? base-opts)))
               max-red (check-nonneg-long :max-redirects (:max-redirects candidate))
               max-bytes (check-nonneg-long :max-response-bytes (:max-response-bytes candidate))
+              max-request (check-positive-long :max-request-bytes (:max-request-bytes candidate))
               follow (check-boolean :follow-redirects? (:follow-redirects? candidate))
               headers (normalize-request-headers (:headers candidate))
-              method (normalize-method (:method candidate))]
+              method (normalize-method (:allowed-methods base-opts) (:method candidate))
+              raw-body (:body candidate)
+              body-check (cond
+                           (not (:ok? max-request))
+                           max-request
+
+                           (not (:ok? method))
+                           {:ok? true :value nil}
+
+                           (some? raw-body)
+                           (cond
+                             (= mode :resolve-redirects)
+                             (invalid-option ":body is not supported with resolve-redirects")
+
+                             (not= "POST" (:value method))
+                             (invalid-option (str ":body is only supported for POST requests; "
+                                                  "enable :post in :allowed-methods"))
+
+                             :else
+                             (normalize-request-body raw-body (:value max-request)))
+
+                           :else
+                           {:ok? true :value nil})]
           (if-let [bad (some #(when-not (:ok? %) %)
                              [budget hop body-timeout min-body-rate as content-types idn
-                              max-red max-bytes follow headers method])]
+                              max-red max-bytes max-request follow headers method body-check])]
             bad
             {:ok? true
-             :call-opts (assoc candidate
-                               :budget-ms (:value budget)
-                               :hop-timeout-ms (:value hop)
-                               :body-timeout-ms (:value body-timeout)
-                               :min-body-bytes-per-sec (:value min-body-rate)
-                               :as (:value as)
-                               :content-types (:value content-types)
-                               :idn? (:value idn)
-                               :max-redirects (:value max-red)
-                               :max-response-bytes (:value max-bytes)
-                               :follow-redirects? (:value follow)
-                               :headers (:headers headers)
-                               :method (:value method))}))))))
+             :call-opts (-> candidate
+                            (dissoc :body)
+                            (assoc :budget-ms (:value budget)
+                                   :hop-timeout-ms (:value hop)
+                                   :body-timeout-ms (:value body-timeout)
+                                   :min-body-bytes-per-sec (:value min-body-rate)
+                                   :as (:value as)
+                                   :content-types (:value content-types)
+                                   :idn? (:value idn)
+                                   :max-redirects (:value max-red)
+                                   :max-response-bytes (:value max-bytes)
+                                   :max-request-bytes (:value max-request)
+                                   :body-bytes (:value body-check)
+                                   :follow-redirects? (:value follow)
+                                   :headers (:headers headers)
+                                   :method (:value method)))}))))))
 
 (defn- boundary-error
   "Last-resort mapping of an escaped Throwable to the structured error shape."
@@ -1503,10 +1641,10 @@
     (if-not (:ok? client-check)
       (error-result (:code client-check) (:message client-check) [] nil {})
       (let [base-opts (:opts client)
-            checked (validate-call-opts base-opts (if (map? opts) opts {:url nil}))]
+            checked (validate-call-opts base-opts (if (map? opts) opts {:url nil}) mode)]
         (if-not (:ok? checked)
           (let [e (:error checked)]
-            (error-result (:code e) (:message e) [] nil {}))
+            (error-result (:code e) (:message e) [] nil (dissoc e :code :message)))
           (let [call-opts (:call-opts checked)
                 length-error (url/check-url-length (:url call-opts))
                 idn? (boolean (:idn? call-opts))
@@ -1537,12 +1675,15 @@
                     initial-headers (:headers call-opts)
                     initial-method (if (= mode :resolve-redirects)
                                      "HEAD"
-                                     (:method call-opts))]
+                                     (:method call-opts))
+                    initial-body (when (= mode :request)
+                                   (:body-bytes call-opts))]
                 (loop [cur (:url parsed-res)
                        hops []
                        redirects 0
                        headers initial-headers
                        method initial-method
+                       body initial-body
                        visited #{}]
                   (let [href (:href cur)
                         done-hops hops
@@ -1569,7 +1710,7 @@
                              :error (merge e {:hop hop-no :url href :host (:host cur)})
                              :hops (conj done-hops {:url href :status nil :method method :blocked true})
                              :final-url href})
-                          (let [attempt (execute-hop-with-fallback client call-opts cur method headers
+                          (let [attempt (execute-hop-with-fallback client call-opts cur method headers body
                                                                    deadline (= mode :resolve-redirects))]
                             (if-not (:ok? attempt)
                               (let [e (:error attempt)]
@@ -1628,13 +1769,27 @@
                                                   headers' (if cross? (url/strip-sensitive-headers headers) headers)
                                                   method' (if (= mode :resolve-redirects)
                                                             "HEAD"
-                                                            (next-method status (:method resp)))]
-                                              (recur next-url
-                                                     hops'
-                                                     (inc redirects)
-                                                     headers'
-                                                     method'
-                                                     (conj visited href)))))))))))))))))))))))))
+                                                            (next-method status (:method resp)))
+                                                  body' (when (contains? body-methods method') body)
+                                                  non-empty-body? (and (some? body')
+                                                                       (pos? (alength ^bytes body')))
+                                                  body-refused? (and cross?
+                                                                     (contains? #{307 308} status)
+                                                                     non-empty-body?)]
+                                              (if body-refused?
+                                                (error-result :ssrf/redirect-body-refused
+                                                              (str "refusing to replay request body across origins to " next-href)
+                                                              hops' href
+                                                              {:hop (inc (count hops'))
+                                                               :url next-href
+                                                               :host (:host next-url)})
+                                                (recur next-url
+                                                       hops'
+                                                       (inc redirects)
+                                                       headers'
+                                                       method'
+                                                       body'
+                                                       (conj visited href))))))))))))))))))))))))))
 
 (defn- run-request
   "Boundary-guarded request engine. Never throws for network, DNS,
@@ -1660,11 +1815,20 @@
 
   `opts` may be a URL string or a map with:
     :url                  (required) http/https URL
-    :method               :get (default) or :head (\"GET\" / \"HEAD\" accepted)
+    :method               :get (default), :head, or :post when :post is
+                          enabled via the client's :allowed-methods
+                          (\"GET\" / \"HEAD\" / \"POST\" accepted)
     :headers              map of header names (string/keyword) to string values
+    :body                 optional request body for POST only: a string
+                          (UTF-8 encoded) or byte[] (copied snapshot);
+                          streams and other types are rejected. Same-origin
+                          307/308 redirects replay the snapshot; 301/302/303
+                          drop it and switch to GET; cross-origin 307/308 with a
+                          non-empty body fail with :ssrf/redirect-body-refused.
     :max-redirects        override client default
     :budget-ms            override client default
     :max-response-bytes   override client default
+    :max-request-bytes    override client default request-body byte cap
     :hop-timeout-ms       override client default (absolute per-hop deadline)
     :body-timeout-ms      override client default (max body-read time after headers)
     :min-body-bytes-per-sec override client default (minimum average body
@@ -1700,6 +1864,7 @@
 
   Uses HEAD for every hop and retries with GET (body discarded) when a hop
   answers 405/501, matching the QRSL resolver contract. Returns the same
-  structured shape as `request` (without `:body`). Never throws."
+  structured shape as `request` (without `:body`). A per-call `:body` is
+  rejected with :ssrf/invalid-option. Never throws."
   ([client opts-or-url] (run-request client (coerce-opts opts-or-url) :resolve-redirects))
   ([client url opts] (run-request client (assoc (coerce-opts opts) :url url) :resolve-redirects)))

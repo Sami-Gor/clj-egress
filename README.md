@@ -10,7 +10,7 @@
 
 When your app previews a link, fetches a feed, or follows a URL from a QR code, it’s your server—not the person who supplied the link—that makes the request. Your server may be able to reach things that person can’t, such as a private dashboard or an internal service. A URL can also look harmless at first and then redirect somewhere private. This kind of abuse is called server-side request forgery (SSRF).
 
-clj-egress is a small Clojure/JVM HTTP client for features that need to fetch untrusted links. It checks where each request is going, applies the same checks to every redirect, and limits how long it waits and how much it reads. It supports GET and HEAD; it’s a layer of protection, not a replacement for network-level controls.
+clj-egress is a small Clojure/JVM HTTP client for features that need to fetch untrusted links. It checks where each request is going, applies the same checks to every redirect, and limits how long it waits and how much it reads. It supports GET and HEAD by default, with opt-in POST and bounded request bodies; it’s a layer of protection, not a replacement for network-level controls.
 
 ## Demo
 
@@ -18,7 +18,7 @@ clj-egress is a small Clojure/JVM HTTP client for features that need to fetch un
 
 ## How it works
 
-At connection time, a custom Apache HttpClient 5 DnsResolver validates every address returned for a hostname. The client connects using those same validated addresses rather than resolving the name again. That prevents a DNS answer from changing between the safety check and the connection. The client also checks the connected peer before processing the response in its handler, and removes Authorization, Cookie, and Proxy-Authorization when a redirect crosses origins.
+At connection time, a custom Apache HttpClient 5 DnsResolver validates every address returned for a hostname. The client connects using those same validated addresses rather than resolving the name again. That prevents a DNS answer from changing between the safety check and the connection. A connection-factory wrapper also validates the connected socket's peer address before any request bytes (including request bodies) are written, and the response handler re-checks the peer before processing the response. Authorization, Cookie, and Proxy-Authorization are removed when a redirect crosses origins.
 
 ![A naive client resolves twice and can be redirected to 127.0.0.1; clj-egress resolves once per hop](docs/assets/1-dns-rebinding.svg)
 
@@ -180,7 +180,7 @@ credentials. It is designed to close these gaps:
 | NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`) | Embedded IPv4 extracted and re-checked |
 | IPv6 zone IDs (`fe80::1%25eth0`) | Rejected by the URL parser with `:ssrf/invalid-host` ("IPv6 zone IDs are not supported") |
 | DNS rebinding | Host resolved **once per hop** and **every** address validated inside a custom `DnsResolver` at connect time; the connection uses that same resolution (no gap between check and connect) |
-| Resolver bypass (`HttpHost.getAddress()` / IP literals) | Post-connect peer IP read from `HttpClientContext → EndpointDetails → getRemoteAddress` and re-checked against the blocklist |
+| Resolver bypass (`HttpHost.getAddress()` / IP literals) | Connected socket peer IP validated in the connection factory before any request bytes are written (including request bodies), then post-connect peer IP read from `HttpClientContext → EndpointDetails → getRemoteAddress` and re-checked before response processing |
 | Redirect to internal target / non-HTTP scheme / loop | Redirects are never handled by HttpClient; manual hop-by-hop loop validates scheme, host and target before connecting |
 | Credential leakage on cross-origin redirect | `Authorization`, `Cookie`, `Proxy-Authorization` stripped when scheme/host/port changes |
 | Slow or oversized responses | Wall-clock budget, per-hop connect/response timeouts, response-byte cap, request cancellation on expiry, HTTP/1.1 response header-count (200) and line-length (8192-byte) limits |
@@ -239,6 +239,8 @@ Anything unparseable, `nil`, or of an unexpected length is **blocked**
 | `:allowed-cidrs` | `nil` | Optional collection of allowed IPv4/IPv6 literals or CIDR ranges (e.g. `"192.0.2.10/32"`, `"2001:db8::/48"`). A non-empty list restricts IPs and explicitly permits matching otherwise blocked private/transition ranges. Aliases: `:allow-cidrs`, `:allowed-networks`, `:allowed-ips`, `:ip-allowlist`, `:cidr-allowlist` |
 | `:blocked-cidrs` | `nil` | Optional collection of blocked IPv4/IPv6 literals or CIDR ranges; always takes precedence over allow rules. Aliases: `:block-cidrs`, `:deny-cidrs`, `:blocked-networks`, `:blocked-ips`, `:ip-blocklist`, `:cidr-blocklist` |
 | `:max-response-bytes` | `65536` | Body cap; larger bodies are truncated (`:truncated? true`) |
+| `:max-request-bytes` | `1048576` (1 MiB) | Hard cap on per-call request bodies (encoded bytes); larger bodies fail with `:ssrf/request-body-too-large`. Can be overridden per call |
+| `:allowed-methods` | `#{:get :head}` | Instance-level method allowlist; supported methods are `:get`, `:head`, and `:post`. `:post` must be explicitly enabled for POST requests and request bodies. Cannot be overridden per call |
 | `:max-connections` | `16` | Pool size |
 | `:executor` | `nil` | Optional caller-owned `java.util.concurrent.Executor`; never shut down by `close!`. When `nil`, uses per-task virtual threads on JDK 21+ or a bounded daemon `ThreadPoolExecutor` on JDK 17+ |
 | `:user-agent` | `"qrsl-ssrf/0.1"` | User-Agent header |
@@ -262,17 +264,45 @@ to exact hosts and dot-boundary subdomain suffixes on every hop.
 
 ### `(request client url-or-opts)` / `(request client url opts)`
 
-Per-call options: `:url`, `:method` (`:get` default, `:head`), `:headers`,
-and overrides for `:max-redirects`, `:budget-ms`, `:max-response-bytes`,
-`:hop-timeout-ms`, `:body-timeout-ms`, `:min-body-bytes-per-sec`,
-`:as`, `:content-types`, `:idn?` (alias `:allow-idn?`), `:follow-redirects?`.
-Instance-level options (`:resolver`,
-`:allow-loopback?`, `:allow-addresses`, `:allow-public-transition?`,
-`:allowed-hosts`, `:blocked-hosts`, `:allowed-cidrs`, `:blocked-cidrs`,
-`:max-connections`, `:executor`, `:user-agent`) are configured on
-`make-client` only and are rejected per call with `:ssrf/invalid-option`.
+Per-call options: `:url`, `:method` (`:get` default, `:head`, or `:post`
+when enabled via `:allowed-methods`), `:headers`, `:body` (POST only: string
+or `byte[]`), and overrides for `:max-redirects`, `:budget-ms`,
+`:max-response-bytes`, `:max-request-bytes`, `:hop-timeout-ms`,
+`:body-timeout-ms`, `:min-body-bytes-per-sec`, `:as`, `:content-types`,
+`:idn?` (alias `:allow-idn?`), `:follow-redirects?`.
+Instance-level options (`:resolver`, `:allow-loopback?`, `:allow-addresses`,
+`:allow-public-transition?`, `:allowed-methods`, `:allowed-hosts`,
+`:blocked-hosts`, `:allowed-cidrs`, `:blocked-cidrs`, `:max-connections`,
+`:executor`, `:user-agent`) are configured on `make-client` only and are
+rejected per call with `:ssrf/invalid-option`.
 
 Success: `{:ok? true :status int :final-url string :hops [...] :headers {...} :body string :truncated? bool}`
+
+#### Request bodies and POST
+
+POST is opt-in per client: `:allowed-methods` defaults to `#{:get :head}` and
+must include `:post`. Per-call `:body` accepts a `string` (encoded as UTF-8) or
+a `byte[]` (copied to an immutable snapshot before any network/DNS work);
+streams and all other types fail closed with `:ssrf/invalid-option`. `:body`
+on GET/HEAD, on `resolve-redirects`, or without `:post` enabled is rejected;
+POST without `:body` and with empty string/`byte[]` are allowed. Bodies larger
+than `:max-request-bytes` (default 1 MiB, overridable per call) fail before any
+network activity with `:ssrf/request-body-too-large` and include `:limit` and
+`:size`.
+
+`Content-Type` is caller-controlled via `:headers` (the client does not infer
+one); `Content-Length`/`Transfer-Encoding` remain client-managed (caller
+overrides are rejected as `:ssrf/invalid-header`, including `Expect`).
+Redirect behavior:
+
+- Same-origin `307`/`308` replay the exact immutable body snapshot with a fresh
+  `ByteArrayEntity` per hop.
+- `301`/`302`/`303` drop the body and transition to `GET` per `next-method`.
+- Cross-origin `307`/`308` with a non-empty body fail closed with
+  `:ssrf/redirect-body-refused` (including hop, target URL, and host context)
+  before the next hop is requested; empty/no body follows with sensitive
+  headers stripped.
+- `resolve-redirects` rejects `:body` with `:ssrf/invalid-option`.
 
 ### `(resolve-redirects client url-or-opts)` / `(resolve-redirects client url opts)`
 
@@ -323,7 +353,9 @@ remain usable. Idempotent; returns true.
 | `:ssrf/credentials-in-url` | URL carries `user:pass@` or `user@` |
 | `:ssrf/invalid-host` | Malformed host / IPv6 literal / unbracketed IPv6 |
 | `:ssrf/invalid-port` | Port outside 1–65535 or non-numeric |
-| `:ssrf/invalid-header` | Invalid header name/value, non-map `:headers`, or caller-supplied client-managed header (e.g. `Host`, `Connection`, `Content-Length`, `Transfer-Encoding`, `TE`) |
+| `:ssrf/invalid-header` | Invalid header name/value, non-map `:headers`, or caller-supplied client-managed header (e.g. `Host`, `Connection`, `Content-Length`, `Transfer-Encoding`, `TE`, `Accept-Encoding`, `Expect`) |
+| `:ssrf/request-body-too-large` | Request `:body` exceeds `:max-request-bytes` (error includes `:limit` and `:size`) |
+| `:ssrf/redirect-body-refused` | Cross-origin `307`/`308` would require replaying a non-empty request body (error includes target `:url` and `:host`) |
 | `:ssrf/content-type-not-allowed` | Response `Content-Type` is missing or not in the configured `:content-types` allowlist |
 | `:ssrf/bad-redirect` | Malformed, empty/whitespace-only, control-character, or over-long (>2048 characters) `Location` |
 | `:ssrf/too-many-redirects` | Redirect cap exceeded |
@@ -354,6 +386,7 @@ src/qrsl/ssrf/
                 .disableRedirectHandling / .disableAutomaticRetries
                 .disableCookieManagement / .disableContentCompression
                 custom DnsResolver (validate all answers, fail closed)
+                connection-factory peer check (before any request bytes are written)
                 post-connect check via HttpClientContext.getEndpointDetails()
                 manual redirect loop (scheme, hop cap, budget, loop detection,
                 fragment-only stop, cross-origin header stripping, bounded body reads)
@@ -371,11 +404,13 @@ parse/validate URL
             └─ HC5 connect: custom DnsResolver resolves ONCE per hop, validates
                every answer, throws UnknownHostException before any socket if
                blocked (this is the only DNS lookup for the hop)
-                 └─ response handler: read peer IP from EndpointDetails,
-                    re-check blocklist (post-connect verification)
-                      └─ status/Location: final response (bounded body read)
-                         or resolve Location → validate → strip headers if
-                         cross-origin → next hop until final/limit/loop/budget
+                 └─ connection factory: validate connected socket peer IP
+                    before writing any request bytes (including POST bodies)
+                      └─ response handler: read peer IP from EndpointDetails,
+                         re-check blocklist (post-connect verification)
+                           └─ status/Location: final response (bounded body read)
+                              or resolve Location → validate → strip headers if
+                              cross-origin → next hop until final/limit/loop/budget
 ```
 
 ### Relationship to `url-resolver.js` (QRSL)
@@ -423,7 +458,7 @@ Testing qrsl.ssrf.ssrf-test
 
 Testing qrsl.ssrf.url-test
 
-Ran 78 tests containing 1443 assertions.
+Ran 85 tests containing 1599 assertions.
 0 failures, 0 errors.
 ```
 
@@ -535,11 +570,18 @@ $ clojure -M -e '(require (quote [qrsl.ssrf.core :as ssrf])) ... (ssrf/request c
   removed before requests and origin comparison (for example `/a/../b` becomes
   `/b`); fragment-only redirects return the current 3xx response without
   another request.
-- **Methods:** GET and HEAD are the intended methods; no request-body
-  upload API. Redirect handling switches non-GET/HEAD methods to GET on 303
-  and on 301/302 as browsers do; GET and HEAD methods remain stable across
-  301/302/303/307/308, and `resolve-redirects` applies the GET fallback for
-  405/501 only to the current hop.
+- **Methods and request bodies:** GET and HEAD are the default methods; POST
+  is opt-in per client via `:allowed-methods` (supported methods: `:get`,
+  `:head`, `:post`). Request bodies must be strings (UTF-8) or `byte[]`
+  (copied snapshot), capped by `:max-request-bytes` (default 1 MiB); streams,
+  multipart/file-upload helpers, and other methods are not supported. POST
+  without `:body` or with an empty body is allowed. Redirect handling switches
+  `POST` to `GET` and drops the body on `301`/`302`/`303`; same-origin
+  `307`/`308` replay the exact body snapshot; cross-origin `307`/`308` with a
+  non-empty body fail closed with `:ssrf/redirect-body-refused`; GET and HEAD
+  methods remain stable across `301`/`302`/`303`/`307`/`308`, and
+  `resolve-redirects` rejects `:body` and applies the GET fallback for
+  `405`/`501` only to the current hop.
 - **Custom host/CIDR policy hooks.** `:allowed-hosts` / `:blocked-hosts`
   match exact hostnames or dot-boundary subdomain suffixes after lowercase
   ASCII/punycode normalization; `:allowed-cidrs` / `:blocked-cidrs` accept
@@ -553,8 +595,8 @@ $ clojure -M -e '(require (quote [qrsl.ssrf.core :as ssrf])) ... (ssrf/request c
   (`0x00`–`0x1F`, `0x7F`) are rejected fail-closed (`:ssrf/invalid-header` /
   `:ssrf/bad-redirect`) without throwing. Caller-supplied framing/routing
   headers managed by the client — `Host`, `Connection`, `Content-Length`,
-  `Transfer-Encoding`, `TE`, `Accept-Encoding`, `Upgrade`, `Proxy-Connection`,
-  and `Trailer` — are rejected case-insensitively with
+  `Transfer-Encoding`, `TE`, `Accept-Encoding`, `Expect`, `Upgrade`,
+  `Proxy-Connection`, and `Trailer` — are rejected case-insensitively with
   `:ssrf/invalid-header` before the request reaches Apache HttpClient, so
   callers cannot override the client's `Accept-Encoding: identity` or
   `Connection: close`. Empty or whitespace-only `Location` headers fail closed
