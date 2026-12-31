@@ -8,14 +8,17 @@
             [qrsl.ssrf.url :as qurl])
   (:import (com.sun.net.httpserver Headers HttpHandler HttpsConfigurator HttpsExchange HttpsServer)
            (java.io IOException)
-           (java.net InetAddress)
+           (java.net InetAddress ServerSocket Socket)
+           (java.nio.charset StandardCharsets)
            (java.security KeyStore)
            (java.util Locale)
            (java.util.concurrent Callable Executor ExecutorService Executors
                                  FutureTask ThreadFactory ThreadPoolExecutor
                                  TimeUnit)
            (javax.net.ssl ExtendedSSLSession KeyManagerFactory SNIHostName SSLContext)
-           (org.apache.hc.client5.http.impl.io PoolingHttpClientConnectionManager)))
+           (org.apache.hc.client5.http.impl.io PoolingHttpClientConnectionManager)
+           (org.apache.hc.core5.http HttpConnection)
+           (org.apache.hc.core5.http.io HttpConnectionFactory)))
 
 ;; ---------------------------------------------------------------------------
 ;; Shared local HTTP server (127.0.0.1, ephemeral port)
@@ -23,6 +26,7 @@
 
 (def ^:private port-atom (atom nil))
 (def ^:private server-atom (atom nil))
+(def ^:private echo-request-hits (atom 0))
 
 (defn- send-trickle-response
   "Send headers immediately with a fixed Content-Length, then write `total`
@@ -52,6 +56,13 @@
     (.set (.getResponseHeaders ex) "Content-Type" content-type))
   (ts/send-response ex status body))
 
+(defn- read-request-body
+  "Read and return the full request body as a byte array."
+  ^bytes [^com.sun.net.httpserver.HttpExchange ex]
+  (let [^java.io.InputStream in (.getRequestBody ex)]
+    (with-open [in in]
+      (.readAllBytes in))))
+
 (def ^:private binary-bytes
   (byte-array (map unchecked-byte [0 1 2 127 128 254 255 65 66 67])))
 
@@ -75,6 +86,30 @@
         (= p "/big") (ts/send-response ex 200 (apply str (repeat 1000 "a")))
         (= p "/echo-auth") (ts/send-response ex 200 (str "auth=" (or (ts/header-value ex "Authorization") "none")))
         (= p "/echo-host") (ts/send-response ex 200 (str "host=" (or (ts/header-value ex "Host") "none")))
+        (= p "/echo-request")
+        (do
+          (swap! echo-request-hits inc)
+          (ts/send-response ex 200 (read-request-body ex)))
+        (= p "/echo-request-meta")
+        (let [^bytes b (read-request-body ex)]
+          (ts/send-response ex 200
+                            (str "method=" method
+                                 "|len=" (alength b)
+                                 "|ct=" (or (ts/header-value ex "Content-Type") "none")
+                                 "|te=" (or (ts/header-value ex "Transfer-Encoding") "none")
+                                 "|cl=" (or (ts/header-value ex "Content-Length") "none")
+                                 "|body=" (String. b StandardCharsets/UTF_8))))
+        (str/starts-with? p "/redir-post/")
+        (let [status (parse-long (subs p 12))]
+          (ts/send-redirect ex status "/echo-request-meta"))
+        (= p "/redir-cross-307") (ts/send-redirect ex 307 (str "http://b.test:" @port-ref "/echo-request"))
+        (= p "/redir-cross-308") (ts/send-redirect ex 308 (str "http://b.test:" @port-ref "/echo-request"))
+        (= p "/redir-post-private")
+        (ts/send-redirect ex 303 (str "http://10.0.0.1:" @port-ref "/echo-request"))
+        (= p "/no-read-upload")
+        (do
+          (try (Thread/sleep 1200) (catch InterruptedException _ nil))
+          (try (.close ex) (catch Exception _ nil)))
         (= p "/redir-same") (ts/send-redirect ex 302 "/echo-auth")
         (= p "/redir-cross") (ts/send-redirect ex 302 (str "http://b.test:" @port-ref "/echo-auth"))
         (= p "/idn-redir-to-punycode") (ts/send-redirect ex 302 (str "http://xn--bcher-kva.example:" @port-ref "/echo-auth"))
@@ -195,6 +230,28 @@
           (.setName t (str prefix (swap! counter inc)))
           (.setDaemon t true)
           t)))))
+
+(defn- post-opts []
+  (assoc (base-opts) :allowed-methods #{:get :head :post}))
+
+(defn- parse-request-meta [s]
+  (when-let [[_ method len ct te cl body]
+             (re-matches #"method=([^|]*)\|len=([^|]*)\|ct=([^|]*)\|te=([^|]*)\|cl=([^|]*)\|body=(.*)"
+                         (str s))]
+    {:method method
+     :len (parse-long len)
+     :content-type ct
+     :transfer-encoding te
+     :content-length cl
+     :body body}))
+
+(defn- connected-loopback-socket []
+  (let [^ServerSocket ss (ServerSocket. 0)
+        port (.getLocalPort ss)
+        ^Socket sock (Socket. "127.0.0.1" port)
+        ^Socket accepted (.accept ss)]
+    (.close ss)
+    [sock accepted]))
 
 ;; ---------------------------------------------------------------------------
 ;; Happy path and redirects
@@ -1764,3 +1821,301 @@
               (.stop srv 0)))))
       (finally
         (.delete ks-file)))))
+
+;; ---------------------------------------------------------------------------
+;; Pass 4: opt-in POST and request bodies (issue #6)
+;; ---------------------------------------------------------------------------
+
+(deftest post-method-opt-in-test
+  (testing "defaults keep GET/HEAD only and 1 MiB request cap"
+    (let [c (ssrf/make-client)]
+      (try
+        (is (= #{:get :head} (:allowed-methods (:opts c))))
+        (is (= 1048576 (:max-request-bytes (:opts c))))
+        (finally (ssrf/close! c)))))
+  (with-client (base-opts)
+    (fn [c]
+      (testing "POST is rejected unless enabled"
+        (doseq [opts [{:method :post}
+                      {:method :post :body "x"}
+                      {:method "POST"}]]
+          (let [r (ssrf/request c (url "a.test" "/echo-request") opts)]
+            (is (false? (:ok? r)) (pr-str opts))
+            (is (= :ssrf/invalid-method (get-in r [:error :code])) (pr-str [opts r])))))))
+  (with-client (post-opts)
+    (fn [c]
+      (testing "opt-in client accepts POST"
+        (let [r (ssrf/request c (url "a.test" "/echo-request") {:method :post})]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (= "POST" (get-in r [:hops 0 :method])) (pr-str r))))
+      (testing "unsupported methods remain rejected"
+        (let [r (ssrf/request c (url "a.test" "/ok") {:method :put})]
+          (is (= :ssrf/invalid-method (get-in r [:error :code])) (pr-str r))))
+      (testing ":allowed-methods cannot be overridden per call"
+        (let [r (ssrf/request c (url "a.test" "/ok")
+                              {:allowed-methods #{:get :head :post}})]
+          (is (= :ssrf/invalid-option (get-in r [:error :code])) (pr-str r))))))
+  (testing "make-client validates :allowed-methods"
+    (doseq [bad [nil #{} #{:get :put} #{:post "get"} :post ["GET"] 42]]
+      (is (thrown? clojure.lang.ExceptionInfo (ssrf/make-client {:allowed-methods bad}))
+          (pr-str bad)))))
+
+(deftest request-body-validation-test
+  (with-client (assoc (post-opts) :max-request-bytes 16)
+    (fn [c]
+      (testing "only string and byte[] bodies are accepted"
+        (doseq [b [(java.io.ByteArrayInputStream. (.getBytes "abc" StandardCharsets/UTF_8))
+                   (java.nio.ByteBuffer/wrap (.getBytes "abc" StandardCharsets/UTF_8))
+                   123 :x (fn [] "x") {:a 1}]]
+          (let [r (ssrf/request c (url "a.test" "/echo-request") {:method :post :body b})]
+            (is (false? (:ok? r)) (pr-str b))
+            (is (= :ssrf/invalid-option (get-in r [:error :code])) (pr-str [b r])))))
+      (testing "body on GET/HEAD is rejected"
+        (doseq [m [:get :head]]
+          (let [r (ssrf/request c (url "a.test" "/echo-request") {:method m :body "abc"})]
+            (is (= :ssrf/invalid-option (get-in r [:error :code])) (pr-str [m r])))))
+      (testing "body on resolve-redirects is rejected"
+        (let [r (ssrf/resolve-redirects c (url "a.test" "/ok") {:body "abc"})]
+          (is (= :ssrf/invalid-option (get-in r [:error :code])) (pr-str r))))
+      (testing "per-call :max-request-bytes override"
+        (let [ok (ssrf/request c (url "a.test" "/echo-request-meta")
+                               {:method :post :body "12345678901234567"
+                                :max-request-bytes 17})]
+          (is (true? (:ok? ok)) (pr-str ok)))
+        (let [too-big (ssrf/request c (url "a.test" "/echo-request-meta")
+                                    {:method :post :body "123456789"
+                                     :max-request-bytes 8})]
+          (is (= :ssrf/request-body-too-large (get-in too-big [:error :code])) (pr-str too-big))
+          (is (= 8 (get-in too-big [:error :limit])) (pr-str too-big))
+          (is (= 9 (get-in too-big [:error :size])) (pr-str too-big))))))
+  (testing "oversized bodies fail before any network/DNS work"
+    (let [calls (atom 0)
+          c (ssrf/make-client {:allow-loopback? true
+                               :allowed-methods #{:get :head :post}
+                               :max-request-bytes 8
+                               :resolver (fn [_]
+                                           (swap! calls inc)
+                                           [(InetAddress/getByName "127.0.0.1")])})]
+      (try
+        (doseq [b ["123456789" (.getBytes "123456789" StandardCharsets/UTF_8)]]
+          (let [r (ssrf/request c (url "a.test" "/echo-request") {:method :post :body b})]
+            (is (false? (:ok? r)) (pr-str r))
+            (is (= :ssrf/request-body-too-large (get-in r [:error :code])) (pr-str r))
+            (is (= 8 (get-in r [:error :limit])) (pr-str r))
+            (is (= 9 (get-in r [:error :size])) (pr-str r))
+            (is (= [] (:hops r)) (pr-str r))))
+        (is (zero? @calls) "oversized body must fail before resolver/network")
+        (finally (ssrf/close! c)))))
+  (testing "UTF-8 byte length is enforced for strings"
+    (let [c (ssrf/make-client {:allow-loopback? true
+                               :allowed-methods #{:get :head :post}
+                               :max-request-bytes 2})]
+      (try
+        (let [r (ssrf/request c (url "a.test" "/echo-request") {:method :post :body "éé"})]
+          (is (= :ssrf/request-body-too-large (get-in r [:error :code])) (pr-str r))
+          (is (= 4 (get-in r [:error :size])) (pr-str r))
+          (is (= 2 (get-in r [:error :limit])) (pr-str r)))
+        (finally (ssrf/close! c)))))
+  (testing "byte[] body is copied to an immutable snapshot"
+    (let [^bytes raw (.getBytes "abc" StandardCharsets/UTF_8)
+          res (#'client/normalize-request-body raw 10)]
+      (is (true? (:ok? res)) (pr-str res))
+      (aset-byte raw 0 (byte 0))
+      (is (= "abc" (String. ^bytes (:value res) StandardCharsets/UTF_8)))))
+  (testing ":body is rejected at make-client"
+    (is (thrown? clojure.lang.ExceptionInfo (ssrf/make-client {:body "x"}))))
+  (testing ":max-request-bytes validation"
+    (doseq [bad [0 -1 "x" 1.5]]
+      (is (thrown? clojure.lang.ExceptionInfo (ssrf/make-client {:max-request-bytes bad}))
+          (pr-str bad)))))
+
+(deftest post-request-body-round-trip-test
+  (with-client (post-opts)
+    (fn [c]
+      (testing "UTF-8 string body round-trips with caller Content-Type"
+        (let [body "héllo 🌍"
+              expected-len (alength (.getBytes body StandardCharsets/UTF_8))
+              r (ssrf/request c (url "a.test" "/echo-request-meta")
+                              {:method :post :body body
+                               :headers {"Content-Type" "application/json; charset=utf-8"}})
+              m (parse-request-meta (:body r))]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (= "POST" (get-in r [:hops 0 :method])) (pr-str r))
+          (is (= "POST" (:method m)) (pr-str r))
+          (is (= expected-len (:len m)) (pr-str r))
+          (is (= (str expected-len) (:content-length m)) (pr-str r))
+          (is (= "none" (:transfer-encoding m)) (pr-str r))
+          (is (= "application/json; charset=utf-8" (:content-type m)) (pr-str r))
+          (is (= body (:body m)) (pr-str r))))
+      (testing "byte[] body round-trips exact binary bytes"
+        (let [body (byte-array (map unchecked-byte [0 1 2 127 128 254 255 65 66 67]))
+              r (ssrf/request c (url "a.test" "/echo-request")
+                              {:method :post :body body :as :bytes})]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (= "POST" (get-in r [:hops 0 :method])) (pr-str r))
+          (is (= (seq body) (seq ^bytes (:body r))) (pr-str r))))
+      (testing "POST without :body and empty string/byte[] are accepted"
+        (doseq [opts [{} {:body ""} {:body (byte-array 0)}]]
+          (let [r (ssrf/request c (url "a.test" "/echo-request-meta")
+                                (merge {:method :post} opts))
+                m (parse-request-meta (:body r))]
+            (is (true? (:ok? r)) (pr-str [opts r]))
+            (is (= "POST" (:method m)) (pr-str [opts r]))
+            (is (= 0 (:len m)) (pr-str [opts r]))
+            (is (= "" (:body m)) (pr-str [opts r])))))
+      (testing "Expect header is forbidden"
+        (let [r (ssrf/request c (url "a.test" "/echo-request-meta")
+                              {:method :post :body "x"
+                               :headers {"Expect" "100-continue"}})]
+          (is (= :ssrf/invalid-header (get-in r [:error :code])) (pr-str r)))))))
+
+(deftest post-redirect-body-policy-test
+  (with-client (post-opts)
+    (fn [c]
+      (testing "same-origin 307/308 replay exact body with POST"
+        (doseq [status [307 308]]
+          (let [body "replay-me-é"
+                r (ssrf/request c (url "a.test" (str "/redir-post/" status))
+                                {:method :post :body body
+                                 :headers {"Content-Type" "text/plain"}})
+                m (parse-request-meta (:body r))]
+            (is (true? (:ok? r)) (pr-str [status r]))
+            (is (= 2 (count (:hops r))) (pr-str [status r]))
+            (is (= ["POST" "POST"] (mapv :method (:hops r))) (pr-str [status r]))
+            (is (= "POST" (:method m)) (pr-str [status r]))
+            (is (= body (:body m)) (pr-str [status r]))
+            (is (= "text/plain" (:content-type m)) (pr-str [status r]))
+            (is (= (alength (.getBytes body StandardCharsets/UTF_8)) (:len m))
+                (pr-str [status r])))))
+      (testing "301/302/303 drop the body and transition to GET"
+        (doseq [status [301 302 303]]
+          (let [r (ssrf/request c (url "a.test" (str "/redir-post/" status))
+                                {:method :post :body "drop-me"})
+                m (parse-request-meta (:body r))]
+            (is (true? (:ok? r)) (pr-str [status r]))
+            (is (= 2 (count (:hops r))) (pr-str [status r]))
+            (is (= ["POST" "GET"] (mapv :method (:hops r))) (pr-str [status r]))
+            (is (= "GET" (:method m)) (pr-str [status r]))
+            (is (= 0 (:len m)) (pr-str [status r]))
+            (is (= "" (:body m)) (pr-str [status r])))))
+      (testing "follow-redirects? false does not replay or follow"
+        (let [r (ssrf/request c (url "a.test" "/redir-post/307")
+                              {:method :post :body "once"
+                               :follow-redirects? false})]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (= 307 (:status r)) (pr-str r))
+          (is (= 1 (count (:hops r))) (pr-str r))
+          (is (= ["POST"] (mapv :method (:hops r))) (pr-str r))))
+      (testing "cross-origin 307/308 with non-empty body fail closed before next hop"
+        (doseq [path ["/redir-cross-307" "/redir-cross-308"]]
+          (let [lookups (atom [])
+                resolver-fn (fn [host]
+                              (swap! lookups conj host)
+                              (case host
+                                "a.test" [(InetAddress/getByName "127.0.0.1")]
+                                "b.test" [(InetAddress/getByName "127.0.0.1")]
+                                (throw (java.net.UnknownHostException. ^String host))))
+                c2 (ssrf/make-client (assoc (base-opts)
+                                            :allowed-methods #{:get :head :post}
+                                            :resolver resolver-fn))]
+            (try
+              (let [r (ssrf/request c2 (url "a.test" path)
+                                    {:method :post :body "secret-payload"})]
+                (is (false? (:ok? r)) (pr-str [path r]))
+                (is (= :ssrf/redirect-body-refused (get-in r [:error :code]))
+                    (pr-str [path r]))
+                (is (= 2 (get-in r [:error :hop])) (pr-str [path r]))
+                (is (= (str "http://b.test:" @port-atom "/echo-request")
+                       (get-in r [:error :url]))
+                    (pr-str [path r]))
+                (is (= "b.test" (get-in r [:error :host])) (pr-str [path r]))
+                (is (= 1 (count (:hops r))) (pr-str [path r]))
+                (is (= ["a.test"] @lookups) (pr-str [path @lookups])))
+              (finally (ssrf/close! c2))))))
+      (testing "cross-origin 307 with empty body is allowed"
+        (let [r (ssrf/request c (url "a.test" "/redir-cross-307")
+                              {:method :post :body ""})]
+          (is (true? (:ok? r)) (pr-str r))
+          (is (= 2 (count (:hops r))) (pr-str r))
+          (is (= ["POST" "POST"] (mapv :method (:hops r))) (pr-str r))
+          (is (= "" (:body r)) (pr-str r)))))))
+
+(deftest post-ssrf-regression-test
+  (testing "POST body to a blocked literal is refused before connect"
+    (reset! echo-request-hits 0)
+    (let [c (ssrf/make-client {:allowed-methods #{:get :head :post}
+                               :hop-timeout-ms 1000
+                               :budget-ms 3000})]
+      (try
+        (let [r (ssrf/request c (str "http://127.0.0.1:" @port-atom "/echo-request")
+                              {:method :post :body "secret"})]
+          (is (false? (:ok? r)) (pr-str r))
+          (is (= :ssrf/blocked-ip (get-in r [:error :code])) (pr-str r))
+          (is (zero? @echo-request-hits) "body must not reach a blocked server"))
+        (finally (ssrf/close! c)))))
+  (testing "POST redirect to a private literal is blocked and body not delivered"
+    (reset! echo-request-hits 0)
+    (with-client (post-opts)
+      (fn [c]
+        (let [r (ssrf/request c (url "a.test" "/redir-post-private")
+                              {:method :post :body "secret"})]
+          (is (false? (:ok? r)) (pr-str r))
+          (is (= :ssrf/blocked-ip (get-in r [:error :code])) (pr-str r))
+          (is (= 2 (count (:hops r))) (pr-str r))
+          (is (= 303 (get-in r [:hops 0 :status])) (pr-str r))
+          (is (true? (get-in r [:hops 1 :blocked])) (pr-str r))
+          (is (zero? @echo-request-hits) "body must not reach a private target")))))
+  (testing "DNS answer resolving to loopback is blocked before connect/send"
+    (reset! echo-request-hits 0)
+    (let [c (ssrf/make-client {:allowed-methods #{:get :head :post}
+                               :resolver (fn [_] [(InetAddress/getByName "127.0.0.1")])
+                               :hop-timeout-ms 1000
+                               :budget-ms 3000})]
+      (try
+        (let [r (ssrf/request c (url "blocked.test" "/echo-request")
+                              {:method :post :body "secret"})]
+          (is (= :ssrf/blocked-ip (get-in r [:error :code])) (pr-str r))
+          (is (zero? @echo-request-hits) "body must not reach a blocked server"))
+        (finally (ssrf/close! c))))))
+
+(deftest post-upload-timeout-test
+  (with-client (assoc (post-opts)
+                      :hop-timeout-ms 300
+                      :budget-ms 1500
+                      :max-request-bytes 4194304)
+    (fn [c]
+      (let [r (ssrf/request c (url "a.test" "/no-read-upload")
+                            {:method :post :body (byte-array (* 3 1024 1024))})]
+        (is (map? r) (pr-str r))
+        (is (false? (:ok? r)) (pr-str r))
+        (is (#{:ssrf/timeout :ssrf/budget-exhausted} (get-in r [:error :code]))
+            (pr-str r))))))
+
+(deftest pre-write-peer-validation-test
+  (let [c (ssrf/make-client)
+        opts (:opts c)
+        calls (atom 0)
+        delegate (reify HttpConnectionFactory
+                   (^HttpConnection createConnection [_ ^Socket _socket]
+                     (swap! calls inc)
+                     nil))
+        wrap @#'client/peer-validating-connection-factory
+        wrapped (wrap delegate opts)]
+    (try
+      (let [[^Socket sock ^Socket accepted] (connected-loopback-socket)]
+        (try
+          (testing "blocked socket peer throws IOException before delegate runs"
+            (let [ex (try (.createConnection ^HttpConnectionFactory wrapped sock)
+                          nil
+                          (catch IOException e e))]
+              (is (instance? IOException ex))
+              (is (re-find #"blocked non-public destination" (.getMessage ex)))
+              (is (zero? @calls))))
+          (testing "allowed socket peer delegates"
+            (let [allowed (wrap delegate (assoc opts :allow-loopback? true))]
+              (is (nil? (.createConnection ^HttpConnectionFactory allowed sock)))
+              (is (= 1 @calls))))
+          (finally
+            (.close sock)
+            (.close accepted))))
+      (finally (ssrf/close! c)))))

@@ -3,6 +3,23 @@
 All notable changes to `io.github.sami-gor/clj-egress` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.0] — Unreleased
+
+### Added
+
+- Opt-in POST support via instance-level `:allowed-methods` (default `#{:get :head}`; supported methods `:get`, `:head`, and `:post`). `:post` must be explicitly enabled; default clients continue to reject POST and request bodies.
+- Per-call `:body` for POST accepting only a `string` (UTF-8 encoded) or `byte[]` (copied immutable snapshot). Streams and other types fail closed with `:ssrf/invalid-option`; `:body` on GET/HEAD or `resolve-redirects` is rejected. Add `:max-request-bytes` (default `1048576` / 1 MiB, instance default with per-call override); over-limit bodies fail before network/DNS work with `:ssrf/request-body-too-large` including `:limit` and `:size`. POST without `:body` and with empty string/`byte[]` are supported.
+- Redirect body policy: same-origin `307`/`308` replay the exact immutable body snapshot using a fresh `ByteArrayEntity` per hop; `301`/`302`/`303` drop the body and transition to GET; cross-origin `307`/`308` with a non-empty body fail closed with `:ssrf/redirect-body-refused` (including hop, target URL, and host) before the next hop is requested. Cross-origin `307`/`308` with empty/no body follow with sensitive headers stripped.
+
+### Changed
+
+- Add `Expect` to the caller-forbidden request headers (`:ssrf/invalid-header`); `Content-Type` remains caller-controlled via `:headers` while `Content-Length` and `Transfer-Encoding` stay client-managed.
+- `resolve-redirects` rejects a per-call `:body` with `:ssrf/invalid-option`.
+
+### Security
+
+- Added pre-write peer validation via a connection-factory wrapper: `createConnection(Socket)` validates the connected socket's peer address with `address-blocked?` and throws `IOException` (`"blocked non-public destination ..."`) before any request bytes (including request bodies) are written. The existing response-handler peer check remains as a second layer.
+
 ## [0.2.0] — 2026-12-31
 
 Feature and hardening work merged in PR #33 (`e1ed8c7`), plus changes accumulated since 0.1.0.

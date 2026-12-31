@@ -47,14 +47,17 @@ on `main` and released in the latest `0.x` version.
 ## Scope
 
 In scope: vulnerabilities in `qrsl.ssrf.*` that defeat or weaken the library's
-stated protections (address blocklist, DNS pinning, post-connect peer check,
-redirect policy, header stripping, resource bounds, or total/structured error
+stated protections (address blocklist, DNS pinning, pre-write and post-connect
+peer checks, redirect policy, header stripping, method/request-body gating and
+body replay rules, request/response resource bounds, or total/structured error
 handling).
 
 Out of scope:
 - Documented limitations in the README (for example IDN hostname support being
   opt-in via `:idn?` / `:allow-idn?`, with `:idn?` defaulting to `false` and
-  non-ASCII paths still rejected; GET/HEAD-only methods; and no proxy support).
+  non-ASCII paths still rejected; GET/HEAD defaults with POST opt-in via
+  `:allowed-methods`; string/`byte[]`-only request bodies with no streaming or
+  multipart uploads; and no proxy support).
 - Vulnerabilities in third-party dependencies (Apache HttpClient 5, Clojure,
   SLF4J). Report those upstream, but tell us if they affect `clj-egress`.
 - Findings that rely on the absence of network-level controls that the library

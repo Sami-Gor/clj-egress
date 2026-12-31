@@ -20,9 +20,12 @@
 (defn make-client
   "Create an SSRF-safe client. See `qrsl.ssrf.client/make-client` for options,
   including an optional caller-owned `:executor` (otherwise a JDK 21+
-  virtual-thread executor or JDK 17+ bounded daemon pool is created) and
+  virtual-thread executor or JDK 17+ bounded daemon pool is created),
   instance-level custom policies (`:allowed-hosts`, `:blocked-hosts`,
-  `:allowed-cidrs`, `:blocked-cidrs`)."
+  `:allowed-cidrs`, `:blocked-cidrs`), and request-body controls
+  (`:allowed-methods` defaulting to `#{:get :head}`, with opt-in `:post`;
+  `:max-request-bytes` defaulting to 1 MiB). Connected socket peers are
+  validated before any request bytes are written."
   ([] (client/make-client))
   ([opts] (client/make-client opts)))
 
@@ -57,6 +60,12 @@
   `:content-types` to restrict allowed response media types, and `:idn? true`
   for opt-in UTS #46 IDN punycode host normalization (default rejects
   non-ASCII hosts).
+  POST is opt-in on the client via `:allowed-methods` including `:post`.
+  Per-call `:body` accepts only a string (UTF-8) or `byte[]` (immutable
+  snapshot), capped by `:max-request-bytes`; streams are rejected. Same-origin
+  307/308 redirects replay the snapshot, 301/302/303 drop it and switch to GET,
+  and cross-origin 307/308 with a non-empty body fail with
+  `:ssrf/redirect-body-refused`.
   Returns a structured result map; never throws for network, DNS, validation
   or timeout failures."
   ([client opts-or-url] (client/request client opts-or-url))
@@ -64,6 +73,7 @@
 
 (defn resolve-redirects
   "Resolve a URL to its final destination (HEAD, GET fallback on 405/501)
-  without downloading bodies. Returns a structured result map."
+  without downloading bodies. A per-call `:body` is rejected with
+  `:ssrf/invalid-option`. Returns a structured result map."
   ([client opts-or-url] (client/resolve-redirects client opts-or-url))
   ([client url opts] (client/resolve-redirects client url opts)))
